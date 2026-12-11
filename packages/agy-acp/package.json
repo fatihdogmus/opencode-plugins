@@ -1,6 +1,6 @@
 {
   "name": "@fatihdogmus/opencode-agy-acp",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Runs OpenCode models through Google's Antigravity CLI (agy acp) as an ACP client",
   "license": "MIT",
   "type": "module",
