@@ -61,6 +61,15 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
   set a result, so only `generate` is refused there.
 - The child session's directory is its parent's location; `ctx.worktree.list({ projectID })` lists the project's
   OpenCode worktrees (absolute paths outside the checkout).
+- Usage (OpenCode 2.5.1, read from its bundled code): an AI SDK provider's finish usage is stored on the message as is
+  (`inputTokens.noCache` → input, `cacheRead`/`cacheWrite` → cache, `outputTokens.text`/`reasoning`); it carries no
+  separate context count. The context meter and automatic compaction both take the last message's input + cache +
+  output + reasoning as the occupancy. Compaction's threshold comes from `limit.context`/`limit.input`; with both `0`
+  it is infinite, so automatic compaction never runs, and the meter shows no percentage. The `compaction` hook can set
+  the summary but cannot skip a compaction.
+- With the earlier 512,000 window, an automatic compaction that OpenCode ran when a new user message arrived folded
+  that message into the compacted part, and the request after it held only the checkpoint; the plugin refused it as
+  having no new input (seen 2026-12-11).
 
 ## End to end (this plugin, built, loaded from a project `.opencode/opencode.jsonc`, `opencode run --standalone`)
 

@@ -18,6 +18,8 @@ export interface AgyOptions {
     readonly appendLimit: number
     /** Whether agy's own tool calls are shown in OpenCode as completed tool parts. */
     readonly showTools: boolean
+    /** Whether known agy tools are shown as OpenCode's native tools (`read`, `edit`, `shell`, …). */
+    readonly nativeTools: boolean
     /** When set, session starts, permission decisions and turn ends are appended to this file as JSON lines. */
     readonly logFile?: string
     /**
@@ -91,6 +93,9 @@ export function readOptions(raw: Readonly<Record<string, unknown>> | undefined, 
     if (options.worktrees !== undefined && typeof options.worktrees !== "boolean") {
         throw new Error('agy-acp: option "worktrees" must be a boolean')
     }
+    if (options.nativeTools !== undefined && typeof options.nativeTools !== "boolean") {
+        throw new Error('agy-acp: option "nativeTools" must be a boolean')
+    }
     if (options.showTools !== undefined && typeof options.showTools !== "boolean") {
         throw new Error('agy-acp: option "showTools" must be a boolean')
     }
@@ -106,6 +111,7 @@ export function readOptions(raw: Readonly<Record<string, unknown>> | undefined, 
         handoffLimit: positive(options.handoffLimit, "handoffLimit", DEFAULTS.handoffLimit),
         appendLimit: positive(options.appendLimit, "appendLimit", DEFAULTS.appendLimit),
         showTools: (options.showTools as boolean | undefined) ?? true,
+        nativeTools: (options.nativeTools as boolean | undefined) ?? true,
         ...(typeof options.logFile === "string" ? { logFile: options.logFile } : {}),
         compactAt: parseCompactAt(options.compactAt),
     }

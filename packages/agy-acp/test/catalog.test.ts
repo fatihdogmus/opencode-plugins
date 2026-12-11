@@ -65,8 +65,10 @@ test("toModelInfo describes an agy provider model with its variants and no cost"
     assert.deepEqual(info.variants, [{ id: "high" }, { id: "low" }])
     assert.deepEqual(info.cost, [])
     assert.equal(info.enabled, true)
-    // agy's effective window: it compacts on its own at about 512K (antigravity-cli#1812), not the 1,048,576 it reports.
-    assert.equal(info.limit.context, 512_000)
+    // No window for OpenCode: a message's tokens are the turn's real usage, not the context occupancy, so OpenCode must
+    // not compact on them. 0 is OpenCode's "unknown".
+    assert.equal(info.limit.context, 0)
+    assert.equal(info.limit.output, 65_536)
 })
 
 test("modelsFromSession reads models.availableModels of session/new", () => {

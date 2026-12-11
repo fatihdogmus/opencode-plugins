@@ -155,8 +155,8 @@ test("a permission request is checked against the calling session and agent, and
     )
     assert.equal(textOf(parts as never), "permission: allow")
     // The agy tool call shows as a completed provider-executed tool.
-    const result = parts.find((part) => part.type === "tool-result") as unknown as { isError: boolean; result: { output: string } }
-    assert.deepEqual(result.result, { output: "answer=allow" })
+    const result = parts.find((part) => part.type === "tool-result") as unknown as { isError: boolean; result: string }
+    assert.equal(result.result, "answer=allow")
     const answers = readLog(h.log).filter((entry) => entry.event === "receive" && entry.message?.method === undefined && entry.message?.result?.outcome)
     assert.deepEqual(answers.map((entry) => entry.message!.result.outcome), [{ outcome: "selected", optionId: "allow" }])
 })

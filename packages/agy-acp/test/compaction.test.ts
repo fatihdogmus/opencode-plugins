@@ -79,9 +79,10 @@ test("a turn after one that reported >= compactAt sends /compact once, then the 
         parts.slice(0, 5).map((part) => part.type),
         ["stream-start", "reasoning-start", "reasoning-delta", "reasoning-delta", "reasoning-end"],
     )
-    // The compaction's usage is not added to the turn's usage.
+    // The compaction's usage (1000 in, 9000 cache read, 300 out with 50 thought) is added to the turn's (100, 10, 20, 5).
     const finish = parts.at(-1) as Extract<LanguageModelV3StreamPart, { type: "finish" }>
-    assert.equal(finish.usage.inputTokens.noCache, 100)
+    assert.deepEqual(finish.usage.inputTokens, { total: 10_110, noCache: 1100, cacheRead: 9010, cacheWrite: 0 })
+    assert.deepEqual(finish.usage.outputTokens, { total: 320, text: 265, reasoning: 55 })
     const compact = h.traces.find((trace) => trace.event === "compact")!
     assert.equal(compact.data.before, 5000)
     assert.equal(compact.data.compactAt, 4000)

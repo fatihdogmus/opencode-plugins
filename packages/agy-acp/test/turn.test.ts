@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { toUsage, TurnTranslator } from "../src/turn.ts"
+import { sumUsage, toUsage, TurnTranslator } from "../src/turn.ts"
 
 test("thoughts stream as reasoning and message chunks as text, in separate blocks", () => {
     const translator = new TurnTranslator()
@@ -31,11 +31,12 @@ test("agy tool calls show as provider-executed calls with results; unfinished on
         rawInput: { Path: "/a.txt" },
     })
     assert.equal(call.length, 1)
+    // A known agy tool is shown as OpenCode's own `read`, with OpenCode's field names.
     assert.deepEqual({ ...call[0], input: JSON.parse((call[0] as { input: string }).input) }, {
         type: "tool-call",
         toolCallId: "t1",
-        toolName: "agy_read_file",
-        input: { title: "File a.txt", Path: "/a.txt" },
+        toolName: "read",
+        input: { path: "/a.txt" },
         providerExecuted: true,
         dynamic: true,
     })
@@ -45,7 +46,7 @@ test("agy tool calls show as provider-executed calls with results; unfinished on
         status: "completed",
         content: [{ type: "content", content: { type: "text", text: "file body" } }],
     })
-    assert.deepEqual(done, [{ type: "tool-result", toolCallId: "t1", toolName: "agy_read_file", result: { output: "file body" }, isError: false, dynamic: true }])
+    assert.deepEqual(done, [{ type: "tool-result", toolCallId: "t1", toolName: "read", result: "file body", isError: false, dynamic: true }])
     translator.update({ sessionUpdate: "tool_call", toolCallId: "t2", name: "run_command", status: "pending" })
     const end = translator.finish({ stopReason: "cancelled" })
     assert.equal(end[0]!.type, "tool-result")
@@ -53,20 +54,60 @@ test("agy tool calls show as provider-executed calls with results; unfinished on
     assert.deepEqual((end.at(-1) as { finishReason: unknown }).finishReason, { unified: "other", raw: "cancelled" })
 })
 
+test("agy's { output } wrapping of rawOutput becomes plain text with \\n line endings", () => {
+    const translator = new TurnTranslator()
+    translator.update({ sessionUpdate: "tool_call", toolCallId: "c", name: "run_command", status: "in_progress", rawInput: { CommandLine: "ls" } })
+    const done = translator.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "c",
+        status: "completed",
+        rawOutput: { output: "Command exited with code 0.\n\nCommand output:\nsrc\r\nREADME.md\r\n" },
+    })
+    assert.equal((done[0] as { result: unknown }).result, "Command exited with code 0.\n\nCommand output:\nsrc\nREADME.md\n")
+    assert.equal((done[0] as { toolName: string }).toolName, "shell")
+})
+
+test("nativeTools: false keeps agy's own tool names and arguments", () => {
+    const translator = new TurnTranslator({ nativeTools: false })
+    const [call] = translator.update({ sessionUpdate: "tool_call", toolCallId: "t", name: "read_file", title: "File a.txt", rawInput: { Path: "/a.txt" } })
+    assert.equal((call as { toolName: string }).toolName, "agy_read_file")
+    assert.deepEqual(JSON.parse((call as { input: string }).input), { title: "File a.txt", Path: "/a.txt" })
+})
+
 test("tool calls can be hidden", () => {
     const translator = new TurnTranslator({ showTools: false })
     assert.deepEqual(translator.update({ sessionUpdate: "tool_call", toolCallId: "t1", status: "completed" }), [])
 })
 
-test("usage: input excludes cache in noCache, output splits reasoning, and context occupancy caps sums", () => {
-    assert.deepEqual(toUsage({ inputTokens: 100, outputTokens: 30, thoughtTokens: 10, cachedReadTokens: 50, cachedWriteTokens: 0 }, 1000), {
+test("usage: input excludes cache in noCache, output splits reasoning", () => {
+    assert.deepEqual(toUsage({ inputTokens: 100, outputTokens: 30, thoughtTokens: 10, cachedReadTokens: 50, cachedWriteTokens: 0 }), {
         inputTokens: { total: 150, noCache: 100, cacheRead: 50, cacheWrite: 0 },
         outputTokens: { total: 30, text: 20, reasoning: 10 },
         raw: { inputTokens: 100, outputTokens: 30, thoughtTokens: 10, cachedReadTokens: 50, cachedWriteTokens: 0 },
     })
-    // A multi-step turn whose summed input exceeds what the context holds.
-    const capped = toUsage({ inputTokens: 900_000, outputTokens: 10 }, 40_000)
-    assert.deepEqual(capped.inputTokens, { total: 40_000, noCache: 40_000, cacheRead: undefined, cacheWrite: undefined })
-    // No counts: the context occupancy stands in for the input.
-    assert.deepEqual(toUsage(undefined, 500).inputTokens, { total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined })
+})
+
+test("usage: a multi-step turn's sums are reported as they are, far beyond any context window", () => {
+    // Like a real 71-call agy turn: mostly cache reads, many times the context.
+    const usage = toUsage({ inputTokens: 430_504, cachedReadTokens: 17_554_076, outputTokens: 122_084, thoughtTokens: 60_000 })
+    assert.deepEqual(usage.inputTokens, { total: 17_984_580, noCache: 430_504, cacheRead: 17_554_076, cacheWrite: undefined })
+    assert.deepEqual(usage.outputTokens, { total: 122_084, text: 62_084, reasoning: 60_000 })
+})
+
+test("usage: missing counts stay unknown and nothing stands in for them", () => {
+    assert.deepEqual(toUsage(undefined).inputTokens, { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined })
+    assert.deepEqual(toUsage(undefined).outputTokens, { total: undefined, text: undefined, reasoning: undefined })
+    // Only cache reads known: the total is the cache reads.
+    assert.deepEqual(toUsage({ cachedReadTokens: 70 }).inputTokens, { total: 70, noCache: undefined, cacheRead: 70, cacheWrite: undefined })
+})
+
+test("sumUsage adds counts key by key and keeps missing ones missing", () => {
+    assert.deepEqual(sumUsage({ inputTokens: 1, cachedReadTokens: 2, outputTokens: 3 }, { inputTokens: 10, thoughtTokens: 4, other: 99 }), {
+        inputTokens: 11,
+        outputTokens: 3,
+        thoughtTokens: 4,
+        cachedReadTokens: 2,
+    })
+    assert.equal(sumUsage(undefined, {}), undefined)
+    assert.deepEqual(sumUsage(undefined, { outputTokens: 5 }), { outputTokens: 5 })
 })

@@ -41,7 +41,20 @@ agy through OpenCode, especially for automated or high-volume work. Every turn y
 `agy/gemini-4-neon#high` runs `gemini-4-neon-high`. Without a variant a model runs on `high`, or on agy's first level
 when it has no `high`. The list comes from `agy models` (refreshed in the background at most once a day and saved in
 plugin storage), from each new agy session, and falls back to a built-in copy of agy 1.5.29's list. Usage is reported
-in tokens; cost is 0 because agy is a subscription.
+in tokens; cost is 0 because agy is a subscription. See [Usage](#usage).
+
+## Usage
+
+Each OpenCode message from an `agy` model is one whole agy turn, and the plugin records agy's own usage for it as it is.
+agy runs many model calls inside one turn (one per tool step), each re-reading the conversation, so the usage is the sum
+over those calls: uncached input, cache reads, cache writes, and output (thoughts included). A long turn's input is
+mostly cache reads and can be many times the context window, for example 17.5M cache reads over 71 calls. The usage of
+a `/compact` that `compactAt` runs before a turn is added to that turn.
+
+OpenCode also reads a message's tokens as the context occupancy, for its context meter and for automatic compaction.
+The plugin therefore declares no context window (`0`, unknown) for `agy` models: OpenCode does not compact on these
+sums, and its context meter shows the last turn's tokens without a percentage. agy's real occupancy is not shown in
+OpenCode; agy bounds it itself (see [Compaction](#compaction)).
 
 ## Use it as a subagent
 
@@ -89,7 +102,13 @@ Only existing directories outside the session directory are added. Writes there 
   sent. It shows as a short reasoning block ("Compacting agy's context: 412k tokens ≥ compactAt 400k… done in 3.1s.").
   See [Compaction](#compaction).
 - **Streaming.** agy's thoughts stream as reasoning and its message chunks as text. agy's own tool calls appear as
-  completed `agy_<tool>` tool parts (`showTools`).
+  completed tool parts (`showTools`). Known agy tools are shown as OpenCode's own tools, so OpenCode renders its usual
+  cards (`nativeTools`): `read_file`, `view_file` and `list_dir` as `read` (with `offset`/`limit` from agy's line
+  range), `edit_file` as `edit` (several replacements in one card, the gaps between them elided as `…`), `write_file`
+  as `write`, `run_command` as `shell` (agy's summary as the description), `grep_search` as `grep`, `find_by_name` as
+  `glob`, `read_url_content` as `webfetch` and `search_web` as `websearch`. Other tools, and calls whose arguments do
+  not map cleanly, stay `agy_<tool>` with agy's own arguments. agy still runs every one of them; OpenCode only shows
+  them. Results are plain text: agy's `{"output": "…"}` wrapping is removed and line endings are normalized.
 - **Permissions.** agy's `session/request_permission` is checked with `ctx.permission.assert` for the calling session and
   its agent, so a subagent's own rules apply. Commands are checked as `shell` (the command), edits, deletes and moves as
   `edit` (the path, relative inside the session directory), reads as `read`, searches as `grep`, fetches as `webfetch`,
@@ -112,20 +131,20 @@ agy keeps the conversation in its own session, so agy's context is what grows an
 - **agy compacts on its own at about 512K tokens.** `agy acp` compacts near 512,000 tokens, although it reports a
   1,048,576-token window, and ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`
   ([antigravity-cli#1812](https://github.com/google-antigravity/antigravity-cli/issues/1812), reproduced through
-  1.5.28; the 1.5.29 changelog does not mention a fix). The plugin therefore
-  declares a 512,000-token context window for every `agy` model.
+  1.5.28; the 1.5.29 changelog does not mention a fix). `compactAt` must stay below 512,000.
 - **`compactAt` compacts earlier, between turns.** Long conversations, such as a worker's follow-up rounds, would
   otherwise sit just below that ceiling and send a huge context with every turn. When the last normal turn reported an
   occupancy at or above `compactAt` (default 400K), the next turn first sends agy's own `/compact`, then the prompt.
-  agy keeps its memory of the conversation across the compaction. The `/compact` turn's own usage is not counted: it is
-  not added to the turn's usage, and the occupancy stays unknown until the next normal turn reports it. A new agy
+  agy keeps its memory of the conversation across the compaction. The `/compact` call's usage is added to the turn's
+  usage, but its `usage_update` is not taken as the occupancy, which stays unknown until the next normal turn reports it. A new agy
   session starts with an unknown occupancy; a session resumed after an idle stop keeps the last known one, since agy
   keeps its context. If `/compact` fails, the user's turn runs anyway. Interrupting during the compaction cancels it and
   ends the turn without sending the prompt. `compactAt: 0` turns this off.
 - **It cannot act inside one long turn.** `/compact` only runs between turns; within a single turn with many tool calls,
   agy's own 512K compaction is the only one.
-- **OpenCode's `/compact` stays local.** OpenCode's compaction, manual or automatic, records a plain-text transcript
-  checkpoint in OpenCode and does not call agy, so it does not shrink agy's context.
+- **OpenCode's `/compact` stays local.** OpenCode's compaction records a plain-text transcript checkpoint in OpenCode and
+  does not call agy, so it does not shrink agy's context. OpenCode never compacts `agy` sessions automatically, since
+  they declare no context window (see [Usage](#usage)); a manual `/compact` still works.
 
 ## Options
 
@@ -147,6 +166,7 @@ Pass options with the object form of the plugin entry:
 | `handoffLimit` | `24000` | Longest handoff transcript, in characters. |
 | `appendLimit` | `60000` | Longest text appended to agy's system prompt, in characters. |
 | `showTools` | `true` | Show agy's tool calls as tool parts. |
+| `nativeTools` | `true` | Show known agy tools as OpenCode's own tools (`read`, `edit`, `shell`, …); `false` keeps `agy_<tool>` with agy's arguments. |
 | `compactAt` | `400000` | Context occupancy in tokens at which agy's `/compact` runs before the next turn: a number or a string such as `"400K"` or `"0.4M"`, below 512,000. `0` turns it off. |
 | `logFile` | unset | Append session starts, compactions, permission decisions and turn ends to this file as JSON lines. |
 

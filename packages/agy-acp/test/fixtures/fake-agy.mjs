@@ -96,7 +96,13 @@ async function prompt(id, params) {
             return
         }
         update(sessionId, { sessionUpdate: "usage_update", used: Number(process.env.FAKE_AGY_COMPACT_USED ?? 600000), size: 1048576 })
-        send({ id, result: { stopReason: mode === "refuse" ? "refusal" : "end_turn" } })
+        send({
+            id,
+            result: {
+                stopReason: mode === "refuse" ? "refusal" : "end_turn",
+                usage: { inputTokens: 1000, outputTokens: 300, thoughtTokens: 50, cachedReadTokens: 9000, cachedWriteTokens: 0, totalTokens: 10300 },
+            },
+        })
         return
     }
     if (last.startsWith("PERMISSION ")) {
@@ -129,6 +135,25 @@ async function prompt(id, params) {
             content: [{ type: "content", content: { type: "text", text: `answer=${chosen}` } }],
         })
         update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `permission: ${chosen}` } })
+        send({ id, result: { stopReason: "end_turn" } })
+        return
+    }
+    if (last === "TOOLS") {
+        // Tool calls shaped like agy 1.5.29's (rawInput keys and the `{ output }` wrapping of rawOutput).
+        const calls = [
+            ["read_file", "File src/a.ts", { Path: "/w/src/a.ts", StartLine: "3", EndLine: "4" }, { output: "Showing lines 3-4 of 9\r\n3: one\r\n4: two" }],
+            ["run_command", "ls -la", { CommandLine: "ls -la", WaitMsBeforeAsync: 5000, toolSummary: "List files" }, { output: "Command exited with code 0.\n\nCommand output:\nsrc\r\n" }],
+            ["edit_file", "File src/a.ts", { Path: "/w/src/a.ts", Edits: [{ Target: "one", Replacement: "uno" }, { Target: "two", Replacement: "dos" }] }, { output: "Edited /w/src/a.ts" }],
+            ["write_file", "File src/b.ts", { Path: "/w/src/b.ts", Content: "export {}\n", Overwrite: true }, { output: "Created /w/src/b.ts" }],
+            ["search_web", "\"zip crate\" on Web", { query: "zip crate", domain: "docs.rs" }, { output: "" }],
+            ["manage_task", "Run manage_task", { Action: "status", TaskId: "t-1" }, { output: "running" }],
+        ]
+        for (const [index, [name, title, rawInput, rawOutput]] of calls.entries()) {
+            const toolCallId = `tool-${index}`
+            update(sessionId, { sessionUpdate: "tool_call", toolCallId, name, title, kind: "other", status: "in_progress", rawInput })
+            update(sessionId, { sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput })
+        }
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tools done" } })
         send({ id, result: { stopReason: "end_turn" } })
         return
     }

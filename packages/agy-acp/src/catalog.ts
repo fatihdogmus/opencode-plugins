@@ -45,11 +45,19 @@ export const FALLBACK_MODELS: readonly AgyModel[] = [
 ].map(([id, name]) => ({ id: id!, name: name! }))
 
 /**
- * The context window declared to OpenCode: agy's effective one. agy reports 1,048,576 (`usage_update.size`), but
+ * agy's effective context window, the bound for `compactAt`. agy reports 1,048,576 (`usage_update.size`), but
  * `agy acp` compacts on its own at about 512,000 tokens and ignores `AGY_CLI_AUTO_COMPACT_OVERRIDE`
  * (google-antigravity/antigravity-cli#1812, agy 1.5.29), so a conversation never holds more than that.
  */
 export const CONTEXT_WINDOW = 512_000
+/**
+ * The context window declared to OpenCode: `0`, which OpenCode reads as unknown. OpenCode takes the last message's
+ * tokens as the context occupancy, for its context meter and for automatic compaction, but an agy message carries the
+ * turn's real usage, summed over agy's internal model calls (often many times `CONTEXT_WINDOW`). With an unknown window
+ * OpenCode never compacts on that sum, and its meter shows tokens without a percentage. agy compacts its own context
+ * (on its own and through `compactAt`), which OpenCode's compaction never reaches anyway.
+ */
+export const DECLARED_CONTEXT = 0
 const OUTPUT_LIMIT = 65_536
 
 /** Parses `agy models` output: one `<id>\t<name>` per line; other lines (progress text) are ignored. */
@@ -119,7 +127,7 @@ export function toModelInfo(model: CatalogModel): Model.Info {
         cost: [],
         status: "active",
         enabled: true,
-        limit: { context: CONTEXT_WINDOW, output: OUTPUT_LIMIT },
+        limit: { context: DECLARED_CONTEXT, output: OUTPUT_LIMIT },
     }
     return info as unknown as Model.Info
 }
