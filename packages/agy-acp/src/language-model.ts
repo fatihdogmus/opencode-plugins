@@ -1,0 +1,344 @@
+// The AI SDK language model OpenCode streams an `agy/<model>` turn through: each `doStream` runs one agy turn in the
+// ACP session that belongs to the OpenCode session named in the request headers.
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { AgySession } from "./agy-session.ts"
+import { resolveEffort, type CatalogModel, PROVIDER_ID } from "./catalog.ts"
+import { permissionChecks, selectOption, type PathContext, type PermissionOutcome, type PermissionRequest } from "./permission.ts"
+import { buildHandoff, readTurnInput, type ContentBlock, type PromptMessage } from "./prompt.ts"
+import type { SessionManager } from "./session-manager.ts"
+import { TurnTranslator } from "./turn.ts"
+import type { AgyLaunch, StopTimings } from "./agy-process.ts"
+
+/** Headers the plugin's `model.request` hook sets; OpenCode's own `x-opencode-session-id` backs up the session. */
+export const HEADERS = {
+    session: "x-agy-acp-session",
+    agent: "x-agy-acp-agent",
+    kind: "x-agy-acp-kind",
+    variant: "x-agy-acp-variant",
+} as const
+
+const OPENCODE_SESSION_HEADER = "x-opencode-session-id"
+
+/** What a turn needs to know about its OpenCode session, resolved when an agy session has to be opened. */
+export interface SessionContext {
+    readonly cwd: string
+    readonly additionalDirectories: readonly string[]
+    readonly systemAppend?: string
+    readonly paths: PathContext
+}
+
+export interface PermissionAssert {
+    (input: { sessionID: string; agent?: string; action: string; resources: string[]; metadata: Record<string, unknown> }): Promise<void>
+}
+
+export interface ModelDependencies {
+    readonly manager: SessionManager
+    readonly launch: AgyLaunch
+    readonly clientVersion: string
+    readonly handoffLimit: number
+    readonly showTools: boolean
+    readonly stopTimings?: StopTimings
+    /** How long agy gets to end a cancelled turn before its process is stopped, in ms. */
+    readonly cancelGrace?: number
+    /** Context occupancy (tokens) at which `/compact` runs before the turn; `0` or unset disables. */
+    readonly compactAt?: number
+    /** The catalog entry for a base model ID, if agy lists it. */
+    readonly model: (id: string) => CatalogModel | undefined
+    readonly resolveContext: (sessionID: string, agent: string | undefined) => Promise<SessionContext>
+    readonly assert: PermissionAssert
+    /** Called with each `session/new` response (it lists agy's models). */
+    readonly onSessionOpened?: (session: AgySession) => void
+    readonly log?: (message: string, detail?: unknown) => void
+    /** Structured events (session starts, permission decisions, turn ends) for the `logFile` option. */
+    readonly trace?: (event: string, data: Record<string, unknown>) => void
+}
+
+function header(headers: Record<string, string | undefined> | undefined, name: string): string | undefined {
+    for (const [key, value] of Object.entries(headers ?? {})) {
+        if (key.toLowerCase() === name && value) return value
+    }
+    return undefined
+}
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) return Promise.reject(signal.reason)
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason)
+        signal.addEventListener("abort", onAbort, { once: true })
+        promise.then(
+            (value) => {
+                signal.removeEventListener("abort", onAbort)
+                resolve(value)
+            },
+            (error) => {
+                signal.removeEventListener("abort", onAbort)
+                reject(error)
+            },
+        )
+    })
+}
+
+/**
+ * Answers one agy permission request through OpenCode's permission rules for the calling session and its agent. Every
+ * check must pass; a deny rule or a user rejection selects agy's one-time reject option.
+ */
+export async function decidePermission(
+    request: PermissionRequest,
+    signal: AbortSignal,
+    input: {
+        sessionID: string
+        agent: string | undefined
+        paths: PathContext
+        assert: PermissionAssert
+        log?: ModelDependencies["log"]
+        trace?: ModelDependencies["trace"]
+    },
+): Promise<PermissionOutcome> {
+    const checks = permissionChecks(request, input.paths)
+    const outcome = await check(request, signal, input, checks)
+    input.trace?.("permission", {
+        sessionID: input.sessionID,
+        agent: input.agent,
+        tool: request.toolCall?.name,
+        checks: checks.map(({ action, resources }) => ({ action, resources })),
+        outcome: outcome.outcome,
+    })
+    return outcome
+}
+
+async function check(
+    request: PermissionRequest,
+    signal: AbortSignal,
+    input: Parameters<typeof decidePermission>[2],
+    checks: ReturnType<typeof permissionChecks>,
+): Promise<PermissionOutcome> {
+    try {
+        for (const check of checks) {
+            await abortable(
+                input.assert({
+                    sessionID: input.sessionID,
+                    ...(input.agent ? { agent: input.agent } : {}),
+                    action: check.action,
+                    resources: [...check.resources],
+                    metadata: check.metadata,
+                }),
+                signal,
+            )
+        }
+        return selectOption(request.options, true)
+    } catch (error) {
+        if (signal.aborted) return { outcome: { outcome: "cancelled" } }
+        input.log?.(`permission refused: ${checks.map((check) => `${check.action} ${check.resources.join(", ")}`).join("; ")}`, error)
+        return selectOption(request.options, false)
+    }
+}
+
+/** agy's own command that compacts the conversation (announced in `available_commands_update`). */
+export const COMPACT_PROMPT: readonly ContentBlock[] = [{ type: "text", text: "/compact" }]
+
+/** `412000` → `412k`. */
+function kilo(tokens: number): string {
+    return tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens)
+}
+
+/**
+ * Runs agy's `/compact` as a turn of its own, before the user's turn, when the conversation's last known occupancy
+ * reached `compactAt`. Shown as a short reasoning block. The compaction's usage never counts: it is neither reported
+ * nor taken as the new occupancy, which stays unknown until the next normal turn reports it. A failure is logged and the
+ * user's turn goes on; an abort cancels it (the caller then ends the turn without sending the prompt).
+ */
+async function compactIfNeeded(input: {
+    readonly session: AgySession
+    readonly lease: { contextUsed(): number | undefined; setContextUsed(tokens: number | undefined): void }
+    readonly compactAt: number | undefined
+    readonly signal: AbortSignal
+    readonly emit: (parts: LanguageModelV3StreamPart[]) => void
+    readonly sessionID: string
+    readonly deps: ModelDependencies
+}): Promise<void> {
+    const { session, lease, compactAt, signal, emit, deps } = input
+    const before = lease.contextUsed()
+    if (!compactAt || before === undefined || before < compactAt) return
+    const id = "agy-compaction"
+    emit([
+        { type: "reasoning-start", id },
+        { type: "reasoning-delta", id, delta: `Compacting agy's context: ${kilo(before)} tokens ≥ compactAt ${kilo(compactAt)}…` },
+    ])
+    const started = Date.now()
+    let stopReason: string | undefined
+    let failure: string | undefined
+    try {
+        // Updates of the compaction turn (its usage_update counts the compaction call itself) are ignored.
+        const response = await session.prompt(COMPACT_PROMPT, () => {}, signal, deps.cancelGrace)
+        stopReason = response.stopReason
+    } catch (error) {
+        failure = error instanceof Error ? error.message : String(error)
+    }
+    const durationMs = Date.now() - started
+    const compacted = failure === undefined && stopReason === "end_turn"
+    // After a compaction the occupancy is unknown until the next normal turn reports it.
+    if (compacted) lease.setContextUsed(undefined)
+    deps.trace?.("compact", {
+        sessionID: input.sessionID,
+        acpSessionId: session.id,
+        before,
+        compactAt,
+        stopReason,
+        ...(failure ? { error: failure } : {}),
+        durationMs,
+    })
+    if (!compacted && !signal.aborted) {
+        deps.log?.(`agy compaction did not complete (${failure ?? stopReason}); running the turn anyway`)
+    }
+    const note = compacted
+        ? ` done in ${(durationMs / 1000).toFixed(1)}s.`
+        : signal.aborted
+          ? " cancelled."
+          : ` did not complete (${failure ?? stopReason}); continuing.`
+    emit([
+        { type: "reasoning-delta", id, delta: note },
+        { type: "reasoning-end", id },
+    ])
+}
+
+export function createLanguageModel(modelId: string, deps: ModelDependencies): LanguageModelV3 {
+    async function doStream(options: LanguageModelV3CallOptions) {
+        const headers = options.headers as Record<string, string | undefined> | undefined
+        const sessionID = header(headers, HEADERS.session) ?? header(headers, OPENCODE_SESSION_HEADER)
+        if (!sessionID) throw new Error("agy-acp needs the OpenCode session of the request; its session header is missing")
+        const kind = header(headers, HEADERS.kind) ?? "primary"
+        if (kind !== "primary") {
+            throw new Error(`agy-acp runs agent turns only; a "${kind}" request is not sent to agy`)
+        }
+        const agent = header(headers, HEADERS.agent)
+        const input = readTurnInput(options.prompt as unknown as readonly PromptMessage[])
+        if (input.blocks.length === 0) {
+            throw new Error("agy-acp runs a turn only for new user input, and this request has none")
+        }
+        const catalogModel = deps.model(modelId)
+        const effort = catalogModel ? resolveEffort(catalogModel, header(headers, HEADERS.variant)) : header(headers, HEADERS.variant)
+
+        const turn = new AbortController()
+        const forwardAbort = () => turn.abort(options.abortSignal?.reason)
+        if (options.abortSignal?.aborted) forwardAbort()
+        else options.abortSignal?.addEventListener("abort", forwardAbort, { once: true })
+
+        let context: SessionContext | undefined
+        const acquired = deps.manager.acquire(sessionID, async (resumeId) => {
+            context ??= await deps.resolveContext(sessionID, agent)
+            const resolved = context
+            const session = await AgySession.open({
+                launch: { ...deps.launch, cwd: resolved.cwd },
+                clientVersion: deps.clientVersion,
+                cwd: resolved.cwd,
+                additionalDirectories: resolved.additionalDirectories,
+                ...(resolved.systemAppend ? { systemAppend: resolved.systemAppend } : {}),
+                ...(resumeId ? { resumeId } : {}),
+                permission: (request, signal) =>
+                    decidePermission(request, signal, {
+                        sessionID,
+                        agent,
+                        paths: resolved.paths,
+                        assert: deps.assert,
+                        ...(deps.log ? { log: deps.log } : {}),
+                        ...(deps.trace ? { trace: deps.trace } : {}),
+                    }),
+                ...(deps.log ? { log: deps.log } : {}),
+                ...(deps.stopTimings ? { stopTimings: deps.stopTimings } : {}),
+            })
+            deps.trace?.("session.open", {
+                sessionID,
+                agent,
+                acpSessionId: session.id,
+                resumed: session.resumed,
+                pid: session.process.pid,
+                cwd: resolved.cwd,
+                additionalDirectories: resolved.additionalDirectories,
+                systemAppend: resolved.systemAppend,
+            })
+            if (!session.resumed) deps.onSessionOpened?.(session)
+            return session
+        })
+        const lease = await acquired.catch((error: unknown) => {
+            options.abortSignal?.removeEventListener("abort", forwardAbort)
+            throw error
+        })
+        const { session, fresh } = lease
+        let blocks: ContentBlock[] = input.blocks
+        try {
+            await session.configure("model", catalogModel?.id ?? modelId)
+            if (effort) await session.configure("thought_level", effort)
+            if (fresh) {
+                const handoff = buildHandoff(input.history, input.checkpoint, deps.handoffLimit)
+                if (handoff) blocks = [{ type: "text", text: handoff }, ...blocks]
+            }
+        } catch (error) {
+            options.abortSignal?.removeEventListener("abort", forwardAbort)
+            lease.release()
+            throw error
+        }
+
+        const translator = new TurnTranslator({ showTools: deps.showTools })
+        let consumerGone = false
+        const stream = new ReadableStream<LanguageModelV3StreamPart>({
+            start(controller) {
+                const emit = (parts: LanguageModelV3StreamPart[]) => {
+                    if (consumerGone) return
+                    for (const part of parts) controller.enqueue(part)
+                }
+                const end = () => {
+                    if (!consumerGone) controller.close()
+                }
+                emit([{ type: "stream-start", warnings: [] }])
+                const run = async () => {
+                    await compactIfNeeded({ session, lease, compactAt: deps.compactAt, signal: turn.signal, emit, sessionID, deps })
+                    // Aborted during the compaction: the user's prompt is never sent.
+                    if (turn.signal.aborted) return { stopReason: "cancelled" }
+                    const response = await session.prompt(blocks, (update) => emit(translator.update(update)), turn.signal, deps.cancelGrace)
+                    // Only a normal turn's usage_update tells how full the conversation is.
+                    if (translator.contextUsed !== undefined) lease.setContextUsed(translator.contextUsed)
+                    return response
+                }
+                run()
+                    .then(
+                        (response) => {
+                            deps.trace?.("turn.end", {
+                                sessionID,
+                                model: catalogModel?.id ?? modelId,
+                                effort,
+                                fresh,
+                                stopReason: response.stopReason,
+                                contextUsed: translator.contextUsed,
+                            })
+                            emit(translator.finish(response))
+                            end()
+                        },
+                        (error: unknown) => {
+                            deps.trace?.("turn.error", { sessionID, error: error instanceof Error ? error.message : String(error) })
+                            emit([{ type: "error", error }])
+                            end()
+                        },
+                    )
+                    .finally(() => {
+                        options.abortSignal?.removeEventListener("abort", forwardAbort)
+                        lease.release()
+                    })
+            },
+            cancel() {
+                consumerGone = true
+                turn.abort()
+            },
+        })
+        return { stream, request: { body: { sessionId: session.id, model: catalogModel?.id ?? modelId, effort } } }
+    }
+
+    return {
+        specificationVersion: "v3",
+        provider: PROVIDER_ID,
+        modelId,
+        supportedUrls: {},
+        doGenerate: () =>
+            Promise.reject(new Error("agy-acp streams agent turns only; non-streaming generation is not sent to agy")),
+        doStream,
+    }
+}

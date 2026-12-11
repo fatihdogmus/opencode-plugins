@@ -1,0 +1,286 @@
+import { test, type TestContext } from "node:test"
+import assert from "node:assert/strict"
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import type { Plugin } from "@opencode/plugin"
+import plugin from "../index.ts"
+import { liveProcessCount } from "../src/agy-process.ts"
+import type { AgyModel } from "../src/catalog.ts"
+import { HEADERS } from "../src/language-model.ts"
+import { PROVIDER_NAME, PROVIDER_PACKAGE, setup } from "../src/plugin.ts"
+import { collect, FAKE_AGY, keepAlive, pidAlive, readLog, received, tempDir, textOf, waitFor } from "./helpers.ts"
+
+type Callback = (input: any) => unknown
+
+interface FakeContext {
+    readonly ctx: Plugin.Context
+    readonly hooks: Map<string, { callback: Callback; options?: { providerID?: string } }>
+    readonly providers: { info: any; models: any[] }[]
+    readonly storage: Map<string, unknown>
+    readonly asserts: any[]
+    reloads: number
+    disposed: number
+}
+
+function fakeContext(input: {
+    directory: string
+    options?: Record<string, unknown>
+    session?: Record<string, unknown>
+    agent?: Record<string, unknown>
+    worktrees?: string[]
+    messages?: unknown[]
+    deny?: (input: any) => boolean
+}): FakeContext {
+    const hooks: FakeContext["hooks"] = new Map()
+    const storage = new Map<string, unknown>()
+    const state: FakeContext = {
+        hooks,
+        providers: [],
+        storage,
+        asserts: [],
+        reloads: 0,
+        disposed: 0,
+        ctx: undefined as never,
+    }
+    const registration = () => ({ dispose: async () => void (state.disposed += 1) })
+    let transform: Callback | undefined
+    const runTransform = () => {
+        state.providers.length = 0
+        transform?.({ add: (entry: any) => state.providers.push(entry) })
+    }
+    const ctx = {
+        options: input.options ?? {},
+        location: { directory: input.directory, project: { id: "proj", directory: input.directory, canonical: input.directory } },
+        storage: {
+            get: async (key: string) => storage.get(key),
+            set: async (key: string, value: unknown) => void storage.set(key, value),
+        },
+        provider: {
+            transform: async (callback: Callback) => {
+                transform = callback
+                runTransform()
+                return registration()
+            },
+            reload: async () => {
+                state.reloads += 1
+                runTransform()
+            },
+        },
+        aisdk: {
+            hook: async (name: string, callback: Callback, options?: { providerID?: string }) => {
+                hooks.set(`aisdk.${name}`, { callback, ...(options ? { options } : {}) })
+                return registration()
+            },
+        },
+        session: {
+            hook: async (name: string, callback: Callback, options?: { providerID?: string }) => {
+                hooks.set(`session.${name}`, { callback, ...(options ? { options } : {}) })
+                return registration()
+            },
+            get: async ({ sessionID }: { sessionID: string }) => ({
+                id: sessionID,
+                projectID: "proj",
+                location: { directory: input.directory },
+                ...input.session,
+            }),
+            context: async () => input.messages ?? [],
+        },
+        agent: { get: async () => ({ location: { directory: input.directory }, data: input.agent ?? {} }) },
+        worktree: { list: async () => (input.worktrees ?? []).map((directory) => ({ directory })) },
+        permission: {
+            assert: async (request: any) => {
+                state.asserts.push(request)
+                if (input.deny?.(request)) throw new Error("denied by rule")
+            },
+        },
+    }
+    ;(state as { ctx: unknown }).ctx = ctx
+    return state
+}
+
+const run = async (state: FakeContext, name: string, event: any) => {
+    await state.hooks.get(name)!.callback(event)
+    return event
+}
+
+/** An `agy` executable that runs the fake. */
+function fakeAgyBin(dir: string): string {
+    const bin = join(dir, "agy")
+    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_AGY}" "$@"\n`)
+    chmodSync(bin, 0o755)
+    return bin
+}
+
+function withEnv(t: TestContext, values: Record<string, string>): void {
+    const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]))
+    Object.assign(process.env, values)
+    t.after(() => {
+        for (const [key, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[key]
+            else process.env[key] = value
+        }
+    })
+}
+
+const never = () => new Promise<AgyModel[]>(() => {})
+
+test("the package exports a V2 plugin with the agy-acp id", () => {
+    assert.equal(plugin.id, "agy-acp")
+    assert.equal(typeof plugin.setup, "function")
+})
+
+test("setup registers the agy provider with variant models and provider-scoped hooks", async (t) => {
+    const state = fakeContext({ directory: tempDir() })
+    const cleanup = await setup(state.ctx, { readModels: never })
+    t.after(cleanup)
+    assert.equal(state.providers.length, 1)
+    const { info, models } = state.providers[0]!
+    assert.deepEqual(info, { id: "agy", name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE })
+    assert.match(info.package, /^aisdk:/)
+    const neon = models.find((model) => model.id === "gemini-4-neon")
+    assert.deepEqual(neon.variants.map((variant: { id: string }) => variant.id), ["high", "xhigh", "medium", "low"])
+    assert.ok(models.some((model) => model.id === "claude-opus-5-5"))
+    for (const name of ["aisdk.sdk", "aisdk.language", "session.context", "session.model.request", "session.title", "session.compaction", "session.retry"]) {
+        assert.deepEqual(state.hooks.get(name)?.options, { providerID: "agy" }, name)
+    }
+})
+
+test("the catalog is refreshed from agy, saved, and the provider reloaded", async (t) => {
+    const state = fakeContext({ directory: tempDir() })
+    const fresh: AgyModel[] = [
+        { id: "gemini-5-zinc-low", name: "Gemini 5 Zinc (Low)" },
+        { id: "gemini-5-zinc-high", name: "Gemini 5 Zinc (High)" },
+    ]
+    const cleanup = await setup(state.ctx, { readModels: async () => fresh })
+    t.after(cleanup)
+    await waitFor(() => state.reloads === 1, 2000, "the provider reload")
+    assert.deepEqual(state.providers[0]!.models.map((model) => [model.id, model.variants.map((v: { id: string }) => v.id)]), [["gemini-5-zinc", ["low", "high"]]])
+    assert.deepEqual((state.storage.get("catalog") as { models: AgyModel[] }).models, fresh)
+
+    // A saved, recent catalog is used at once and agy is not asked again.
+    const second = fakeContext({ directory: tempDir() })
+    second.storage.set("catalog", { savedAt: Date.now(), models: fresh })
+    let asked = 0
+    const cleanupSecond = await setup(second.ctx, { readModels: async () => (asked++, fresh) })
+    t.after(cleanupSecond)
+    assert.equal(second.providers[0]!.models[0].id, "gemini-5-zinc")
+    assert.equal(asked, 0)
+})
+
+test("model.request tags agy requests and refuses background generation; title, compaction and retry use no agy turn", async (t) => {
+    const dir = tempDir()
+    const state = fakeContext({ directory: dir, messages: [{ type: "user", text: "Refactor the parser\nplease" }] })
+    const cleanup = await setup(state.ctx, { readModels: never })
+    t.after(cleanup)
+    const event = await run(state, "session.model.request", {
+        sessionID: "ses_1",
+        agent: "worker-neon",
+        kind: "primary",
+        model: { id: "gemini-4-neon", providerID: "agy", variant: "high" },
+        headers: {},
+    })
+    assert.deepEqual(event.headers, {
+        [HEADERS.session]: "ses_1",
+        [HEADERS.agent]: "worker-neon",
+        [HEADERS.kind]: "primary",
+        [HEADERS.variant]: "high",
+    })
+    await run(state, "session.model.request", { sessionID: "ses_1", agent: "title", kind: "title", model: { id: "x" }, headers: {} })
+    await assert.rejects(
+        async () => state.hooks.get("session.model.request")!.callback({ sessionID: "s", agent: "a", kind: "generate", model: { id: "x" }, headers: {} }),
+        /background generation is not sent to agy/,
+    )
+    assert.equal((await run(state, "session.title", { sessionID: "ses_1" })).result, "Refactor the parser")
+    const compaction = await run(state, "session.compaction", {
+        sessionID: "ses_1",
+        messages: [
+            { role: "user", content: [{ type: "text", text: "build it" }] },
+            { role: "assistant", content: [{ type: "text", text: "built" }] },
+        ],
+    })
+    assert.match(compaction.result.summary, /agy keeps the full conversation/)
+    assert.match(compaction.result.summary, /\[user\]\nbuild it\n\n\[assistant\]\nbuilt$/)
+    assert.doesNotMatch(compaction.result.summary, /conversation_handoff|no longer available/)
+    assert.deepEqual((await run(state, "session.retry", { decision: { retry: true, delay: 1 } })).decision, { retry: false })
+    assert.equal(liveProcessCount(), 0, "none of these started agy")
+})
+
+test("a subagent session runs on agy with its role prompt, instructions, extra roots and its own permission rules", async (t) => {
+    const root = tempDir()
+    const project = join(root, "main")
+    const worktree = join(root, "worktrees", "task")
+    const granted = join(root, "reference")
+    for (const dir of [project, worktree, granted]) mkdirSync(dir, { recursive: true })
+    const log = join(root, "agy.log")
+    withEnv(t, { FAKE_AGY_LOG: log })
+    const release = keepAlive()
+    t.after(release)
+    const state = fakeContext({
+        directory: project,
+        options: { agyPath: fakeAgyBin(root) },
+        session: {
+            parentID: "ses_parent",
+            agent: "worker-neon",
+            permissions: [{ action: "external_directory", resource: `${granted}/*`, effect: "allow" }],
+        },
+        agent: { system: "You are worker-neon. Start every reply with [NEON].", permissions: [{ action: "*", resource: "*", effect: "allow" }] },
+        worktrees: [project, worktree],
+        deny: (request) => request.action === "edit",
+    })
+    const cleanup = await setup(state.ctx, { readModels: never, stopTimings: { graceful: 300, terminate: 300 } })
+
+    await run(state, "session.context", {
+        sessionID: "ses_child",
+        agent: "worker-neon",
+        system: [
+            { type: "text", text: "You are worker-neon. Start every reply with [NEON]." },
+            {
+                type: "text",
+                text: "…",
+                metadata: {
+                    experimental: {
+                        instructions: [
+                            { key: "core/codemode", text: "Use execute for tools." },
+                            { key: "core/instructions", text: "Instructions from: AGENTS.md\nRun pnpm check." },
+                        ],
+                    },
+                },
+            },
+        ],
+    })
+    const request = await run(state, "session.model.request", {
+        sessionID: "ses_child",
+        agent: "worker-neon",
+        kind: "primary",
+        model: { id: "gemini-4-neon", providerID: "agy", variant: "low" },
+        headers: { "x-opencode-session-id": "ses_child" },
+    })
+    const language = await run(state, "aisdk.language", { model: { id: "gemini-4-neon" }, sdk: {}, options: {} })
+    const prompt = [{ role: "user", content: [{ type: "text", text: `PERMISSION edit ${join(worktree, "a.ts")}` }] }]
+    const parts = await collect((await language.language.doStream({ prompt, headers: request.headers })).stream)
+    assert.equal(textOf(parts as never), "permission: deny")
+
+    const created = received(log, "session/new")[0]!
+    assert.equal(created.params.cwd, project)
+    assert.deepEqual(created.params.additionalDirectories, [worktree, granted])
+    const append: string = created.params._meta.antigravity.systemPrompt.append
+    assert.match(append, /<opencode_agent name="worker-neon">\nYou are worker-neon\. Start every reply with \[NEON\]\./)
+    assert.match(append, /Run pnpm check\./)
+    assert.doesNotMatch(append, /Use execute for tools/)
+    assert.deepEqual(
+        received(log, "session/set_config_option").map((entry) => `${entry.params.configId}=${entry.params.value}`),
+        ["thought_level=low"],
+    )
+    // The child's own agent and session decide: the edit in the worktree is checked as edit (no external_directory).
+    assert.deepEqual(
+        state.asserts.map(({ sessionID, agent, action, resources }) => ({ sessionID, agent, action, resources })),
+        [{ sessionID: "ses_child", agent: "worker-neon", action: "edit", resources: [join(worktree, "a.ts")] }],
+    )
+
+    const pid = readLog(log).find((entry) => entry.event === "start")!.pid
+    assert.ok(pidAlive(pid))
+    await cleanup()
+    await waitFor(() => !pidAlive(pid), 3000, "agy to exit on unload")
+    assert.equal(liveProcessCount(), 0)
+    assert.equal(state.disposed, 8, "every registration is disposed")
+})

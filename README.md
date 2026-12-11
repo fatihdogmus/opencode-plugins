@@ -9,6 +9,7 @@
 | [`@fatihdogmus/opencode-project-tab-groups`](packages/project-tab-groups) | Groups OpenCode Desktop's tabs by project, with colors, labels and a grouped switcher |
 | [`@fatihdogmus/opencode-voice-input`](packages/voice-input) | Voice prompts for OpenCode Desktop and the TUI, transcribed with your OpenAI account |
 | [`@fatihdogmus/opencode-agentic-review`](packages/agentic-review) | Turn snapshots for the Agentic Review IntelliJ plugin |
+| [`@fatihdogmus/opencode-agy-acp`](packages/agy-acp) | Runs OpenCode models, including subagents, through Google's Antigravity CLI (`agy acp`) |
 
 Install a plugin with `opencode plugin add <package>`, or add its package name to `plugins` in your `opencode.json(c)`;
 OpenCode installs it itself. Each package's README covers its requirements and options.
