@@ -144,6 +144,7 @@ export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {})
         clientVersion: CLIENT_VERSION,
         handoffLimit: options.handoffLimit,
         showTools: options.showTools,
+        nativeTools: options.nativeTools,
         compactAt: options.compactAt,
         ...(overrides.stopTimings ? { stopTimings: overrides.stopTimings } : {}),
         model: (id) => catalog.get(id),

@@ -6,7 +6,7 @@ import { resolveEffort, type CatalogModel, PROVIDER_ID } from "./catalog.ts"
 import { permissionChecks, selectOption, type PathContext, type PermissionOutcome, type PermissionRequest } from "./permission.ts"
 import { buildHandoff, readTurnInput, type ContentBlock, type PromptMessage } from "./prompt.ts"
 import type { SessionManager } from "./session-manager.ts"
-import { TurnTranslator } from "./turn.ts"
+import { sumUsage, TurnTranslator, type PromptResponse } from "./turn.ts"
 import type { AgyLaunch, StopTimings } from "./agy-process.ts"
 
 /** Headers the plugin's `model.request` hook sets; OpenCode's own `x-opencode-session-id` backs up the session. */
@@ -37,6 +37,8 @@ export interface ModelDependencies {
     readonly clientVersion: string
     readonly handoffLimit: number
     readonly showTools: boolean
+    /** Whether known agy tools are shown as OpenCode's native tools (`read`, `edit`, `shell`, …); default true. */
+    readonly nativeTools?: boolean
     readonly stopTimings?: StopTimings
     /** How long agy gets to end a cancelled turn before its process is stopped, in ms. */
     readonly cancelGrace?: number
@@ -143,9 +145,10 @@ function kilo(tokens: number): string {
 
 /**
  * Runs agy's `/compact` as a turn of its own, before the user's turn, when the conversation's last known occupancy
- * reached `compactAt`. Shown as a short reasoning block. The compaction's usage never counts: it is neither reported
- * nor taken as the new occupancy, which stays unknown until the next normal turn reports it. A failure is logged and the
- * user's turn goes on; an abort cancels it (the caller then ends the turn without sending the prompt).
+ * reached `compactAt`. Shown as a short reasoning block. Returns the compaction call's usage, which the caller adds to
+ * the turn's usage; its `usage_update` is never taken as the new occupancy, which stays unknown until the next normal
+ * turn reports it. A failure is logged and the user's turn goes on; an abort cancels it (the caller then ends the turn
+ * without sending the prompt).
  */
 async function compactIfNeeded(input: {
     readonly session: AgySession
@@ -155,10 +158,10 @@ async function compactIfNeeded(input: {
     readonly emit: (parts: LanguageModelV3StreamPart[]) => void
     readonly sessionID: string
     readonly deps: ModelDependencies
-}): Promise<void> {
+}): Promise<Record<string, unknown> | undefined> {
     const { session, lease, compactAt, signal, emit, deps } = input
     const before = lease.contextUsed()
-    if (!compactAt || before === undefined || before < compactAt) return
+    if (!compactAt || before === undefined || before < compactAt) return undefined
     const id = "agy-compaction"
     emit([
         { type: "reasoning-start", id },
@@ -166,11 +169,13 @@ async function compactIfNeeded(input: {
     ])
     const started = Date.now()
     let stopReason: string | undefined
+    let usage: Record<string, unknown> | undefined
     let failure: string | undefined
     try {
         // Updates of the compaction turn (its usage_update counts the compaction call itself) are ignored.
         const response = await session.prompt(COMPACT_PROMPT, () => {}, signal, deps.cancelGrace)
         stopReason = response.stopReason
+        usage = response.usage
     } catch (error) {
         failure = error instanceof Error ? error.message : String(error)
     }
@@ -199,6 +204,7 @@ async function compactIfNeeded(input: {
         { type: "reasoning-delta", id, delta: note },
         { type: "reasoning-end", id },
     ])
+    return usage
 }
 
 export function createLanguageModel(modelId: string, deps: ModelDependencies): LanguageModelV3 {
@@ -278,7 +284,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             throw error
         }
 
-        const translator = new TurnTranslator({ showTools: deps.showTools })
+        const translator = new TurnTranslator({ showTools: deps.showTools, nativeTools: deps.nativeTools ?? true })
         let consumerGone = false
         const stream = new ReadableStream<LanguageModelV3StreamPart>({
             start(controller) {
@@ -290,14 +296,15 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                     if (!consumerGone) controller.close()
                 }
                 emit([{ type: "stream-start", warnings: [] }])
-                const run = async () => {
-                    await compactIfNeeded({ session, lease, compactAt: deps.compactAt, signal: turn.signal, emit, sessionID, deps })
+                const run = async (): Promise<PromptResponse> => {
+                    const compactUsage = await compactIfNeeded({ session, lease, compactAt: deps.compactAt, signal: turn.signal, emit, sessionID, deps })
                     // Aborted during the compaction: the user's prompt is never sent.
-                    if (turn.signal.aborted) return { stopReason: "cancelled" }
+                    if (turn.signal.aborted) return { stopReason: "cancelled", usage: compactUsage }
                     const response = await session.prompt(blocks, (update) => emit(translator.update(update)), turn.signal, deps.cancelGrace)
                     // Only a normal turn's usage_update tells how full the conversation is.
                     if (translator.contextUsed !== undefined) lease.setContextUsed(translator.contextUsed)
-                    return response
+                    // The turn's usage includes the `/compact` call that ran before it.
+                    return compactUsage ? { ...response, usage: sumUsage(compactUsage, response.usage) } : response
                 }
                 run()
                     .then(
