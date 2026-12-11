@@ -1,0 +1,53 @@
+{
+  "name": "@fatihdogmus/opencode-agy-acp",
+  "version": "0.1.0",
+  "description": "Runs OpenCode models through Google's Antigravity CLI (agy acp) as an ACP client",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fatihdogmus/opencode-plugins.git",
+    "directory": "packages/agy-acp"
+  },
+  "homepage": "https://github.com/fatihdogmus/opencode-plugins/tree/main/packages/agy-acp#readme",
+  "bugs": {
+    "url": "https://github.com/fatihdogmus/opencode-plugins/issues"
+  },
+  "keywords": [
+    "opencode",
+    "antigravity",
+    "agy",
+    "acp",
+    "gemini",
+    "provider",
+    "plugin"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc --project tsconfig.build.json",
+    "test": "node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "check": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "3.0.19",
+    "@types/node": "^26.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.2"
+  }
+}

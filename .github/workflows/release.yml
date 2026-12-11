@@ -9,6 +9,7 @@ on:
         type: choice
         options:
           - agentic-review
+          - agy-acp
           - codex-guardian
           - message-timestamps
           - project-tab-groups

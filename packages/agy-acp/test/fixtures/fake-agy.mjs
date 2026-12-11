@@ -1,0 +1,239 @@
+// A stand-in for `agy acp`: stdio JSON-RPC with the shapes agy 1.5.29 uses. Every message it receives is appended to
+// FAKE_AGY_LOG as a JSON line, so tests can assert what the client sent. Prompts steer it:
+//   PERMISSION <kind> <target>  asks session/request_permission for a tool of that kind, then reports the answer
+//   SLOW                        streams one chunk and waits for session/cancel, then ends `cancelled`
+//   HANG                        streams one chunk and never ends (ignores session/cancel)
+//   CRASH                       exits in the middle of the turn
+//   /compact                    (alone) compacts: a large usage_update (FAKE_AGY_COMPACT_USED, default 600000), no text
+// Anything else is echoed back as `echo: <text>` after a thought chunk; `USED=<n>` in it sets the turn's
+// usage_update.used (default 120), and `NOUSAGE` in it sends no usage_update at all.
+// Env: FAKE_AGY_RESUME=fail rejects session/resume; FAKE_AGY_IGNORE_EOF=1 keeps running after stdin closes;
+// FAKE_AGY_IGNORE_TERM=1 ignores SIGTERM; FAKE_AGY_CHILD=1 starts a grandchild process and logs its pid;
+// FAKE_AGY_AUTH=fail fails session/new with agy's auth error; FAKE_AGY_COMPACT=error|refuse|slow makes /compact fail
+// with an RPC error, end with `refusal`, or wait for session/cancel.
+import { spawn } from "node:child_process"
+import { appendFileSync } from "node:fs"
+import { createInterface } from "node:readline"
+
+const LOG = process.env.FAKE_AGY_LOG
+const record = (entry) => {
+    if (LOG) appendFileSync(LOG, `${JSON.stringify({ pid: process.pid, ...entry })}\n`)
+}
+record({ event: "start", argv: process.argv.slice(2), cwd: process.cwd() })
+
+if (process.env.FAKE_AGY_IGNORE_TERM === "1") process.on("SIGTERM", () => record({ event: "sigterm-ignored" }))
+if (process.env.FAKE_AGY_IGNORE_EOF === "1") setInterval(() => {}, 1000)
+if (process.env.FAKE_AGY_CHILD === "1") {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" })
+    record({ event: "grandchild", childPid: child.pid })
+}
+
+const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
+const update = (sessionId, value) => send({ method: "session/update", params: { sessionId, update: value } })
+
+let nextOwnId = 1000
+const waiting = new Map()
+const ask = (method, params) =>
+    new Promise((resolve) => {
+        const id = nextOwnId++
+        waiting.set(id, resolve)
+        send({ id, method, params })
+    })
+
+const MODELS = [
+    ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+    ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
+    ["gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"],
+    ["gemini-4-carbon-low", "Gemini 4 Carbon (Low)"],
+    ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
+    ["claude-opus-5-5-high", "Claude Opus 5.5 (High)"],
+]
+const state = new Map()
+let sessions = 0
+const configOptions = (sessionId) => {
+    const config = state.get(sessionId)
+    return [
+        {
+            id: "model",
+            type: "select",
+            currentValue: config.model,
+            options: [
+                { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+                { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+                { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+            ],
+        },
+        {
+            id: "thought_level",
+            type: "select",
+            currentValue: config.thought_level,
+            options: ["low", "medium", "high", "xhigh"].map((value) => ({ value, name: value })),
+        },
+    ]
+}
+const cancelled = new Set()
+const cancelWaiters = new Map()
+
+async function prompt(id, params) {
+    const sessionId = params.sessionId
+    const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n")
+    const last = text.split("\n").filter(Boolean).at(-1) ?? ""
+    const noUsage = last.includes("NOUSAGE")
+    if (!noUsage) update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1048576 })
+    if (params.prompt.length === 1 && text === "/compact") {
+        // Like agy 1.5.29: one model call, no message chunks, one usage_update counting the compaction call itself.
+        record({ event: "compact", sessionId })
+        const mode = process.env.FAKE_AGY_COMPACT
+        if (mode === "error") {
+            send({ id, error: { code: -32603, message: "compaction failed" } })
+            return
+        }
+        if (mode === "slow") {
+            await new Promise((resolve) => (cancelled.has(sessionId) ? resolve() : cancelWaiters.set(sessionId, resolve)))
+            cancelled.delete(sessionId)
+            send({ id, result: { stopReason: "cancelled" } })
+            return
+        }
+        update(sessionId, { sessionUpdate: "usage_update", used: Number(process.env.FAKE_AGY_COMPACT_USED ?? 600000), size: 1048576 })
+        send({ id, result: { stopReason: mode === "refuse" ? "refusal" : "end_turn" } })
+        return
+    }
+    if (last.startsWith("PERMISSION ")) {
+        const [, kind, ...rest] = last.split(" ")
+        const target = rest.join(" ")
+        const toolCall = {
+            toolCallId: "call-1",
+            name: kind === "execute" ? "run_command" : kind === "edit" ? "write_file" : "tool",
+            kind,
+            title: `${kind} ${target}`,
+            status: "pending",
+            rawInput: kind === "execute" ? { CommandLine: target } : { Path: target },
+            locations: kind === "execute" ? [] : [{ path: target }],
+        }
+        update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "in_progress" })
+        const answer = await ask("session/request_permission", {
+            sessionId,
+            toolCall,
+            options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "allow-always", name: "Always allow", kind: "allow_always" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+        })
+        const chosen = answer.outcome?.optionId ?? answer.outcome?.outcome
+        update(sessionId, {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call-1",
+            status: chosen === "allow" ? "completed" : "failed",
+            content: [{ type: "content", content: { type: "text", text: `answer=${chosen}` } }],
+        })
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `permission: ${chosen}` } })
+        send({ id, result: { stopReason: "end_turn" } })
+        return
+    }
+    if (last === "SLOW" || last === "HANG") {
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } })
+        if (last === "HANG") return
+        await new Promise((resolve) => (cancelled.has(sessionId) ? resolve() : cancelWaiters.set(sessionId, resolve)))
+        cancelled.delete(sessionId)
+        send({ id, result: { stopReason: "cancelled" } })
+        return
+    }
+    if (last === "CRASH") {
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "about to crash" } })
+        setTimeout(() => process.exit(3), 20)
+        return
+    }
+    update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } })
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "echo: " } })
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: last } })
+    // `USED=<n>` in the prompt scripts the context occupancy this turn reports.
+    const used = /\bUSED=(\d+)\b/.exec(last)
+    if (!noUsage) update(sessionId, { sessionUpdate: "usage_update", used: used ? Number(used[1]) : 120, size: 1048576 })
+    send({
+        id,
+        result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 100, outputTokens: 20, thoughtTokens: 5, cachedReadTokens: 10, cachedWriteTokens: 0, totalTokens: 130 },
+        },
+    })
+}
+
+const lines = createInterface({ input: process.stdin })
+lines.on("line", (line) => {
+    const message = JSON.parse(line)
+    record({ event: "receive", message })
+    if (message.method === undefined) {
+        waiting.get(message.id)?.(message.result ?? {})
+        waiting.delete(message.id)
+        return
+    }
+    const { id, method, params } = message
+    switch (method) {
+        case "initialize":
+            send({
+                id,
+                result: {
+                    protocolVersion: 1,
+                    agentCapabilities: {
+                        loadSession: true,
+                        sessionCapabilities: { resume: {}, close: {}, additionalDirectories: {} },
+                        _meta: { antigravity: { systemPrompt: { append: true } } },
+                    },
+                    agentInfo: { name: "Fake Antigravity ACP Server", version: "0.0.0" },
+                    authMethods: [{ id: "oauth-personal", name: "Continue with Google" }],
+                },
+            })
+            return
+        case "session/new": {
+            if (process.env.FAKE_AGY_AUTH === "fail") {
+                send({ id, error: { code: -32000, message: "Authentication required" } })
+                return
+            }
+            const sessionId = `fake-${process.pid}-${++sessions}`
+            state.set(sessionId, { model: "gemini-4-neon", thought_level: "high" })
+            send({
+                id,
+                result: {
+                    sessionId,
+                    models: { availableModels: MODELS.map(([modelId, name]) => ({ modelId, name })), currentModelId: "gemini-4-neon-high" },
+                    configOptions: configOptions(sessionId),
+                },
+            })
+            return
+        }
+        case "session/resume": {
+            if (process.env.FAKE_AGY_RESUME === "fail") {
+                send({ id, error: { code: -32002, message: "Session not found" } })
+                return
+            }
+            state.set(params.sessionId, { model: "gemini-4-neon", thought_level: "high" })
+            send({ id, result: { configOptions: configOptions(params.sessionId) } })
+            return
+        }
+        case "session/set_config_option": {
+            const config = state.get(params.sessionId)
+            config[params.configId] = params.value
+            send({ id, result: { configOptions: configOptions(params.sessionId) } })
+            return
+        }
+        case "session/prompt":
+            void prompt(id, params)
+            return
+        case "session/cancel": {
+            const waiter = cancelWaiters.get(params.sessionId)
+            if (waiter) {
+                cancelWaiters.delete(params.sessionId)
+                waiter()
+            } else cancelled.add(params.sessionId)
+            return
+        }
+        default:
+            if (id !== undefined) send({ id, error: { code: -32601, message: `unknown method ${method}` } })
+    }
+})
+lines.on("close", () => {
+    record({ event: "stdin-closed" })
+    if (process.env.FAKE_AGY_IGNORE_EOF !== "1") process.exit(0)
+})
