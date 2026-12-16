@@ -22,7 +22,7 @@ agy through OpenCode, especially for automated or high-volume work. Every turn y
 ## Requirements
 
 - OpenCode V2 (tested with 2.5.1).
-- The Antigravity CLI on `PATH` as `agy` (tested with 1.5.29), or set the `agyPath` option or `AGY_BIN`.
+- The Antigravity CLI on `PATH` as `agy` (tested with 1.5.32), or set the `agyPath` option or `AGY_BIN`.
 - agy signed in once: run `agy` in a terminal and sign in with Google, or `agy acp --login`. `agy models` must list
   models.
 
@@ -102,13 +102,14 @@ Only existing directories outside the session directory are added. Writes there 
   sent. It shows as a short reasoning block ("Compacting agy's context: 412k tokens ≥ compactAt 400k… done in 3.1s.").
   See [Compaction](#compaction).
 - **Streaming.** agy's thoughts stream as reasoning and its message chunks as text. agy's own tool calls appear as
-  completed tool parts (`showTools`). Known agy tools are shown as OpenCode's own tools, so OpenCode renders its usual
-  cards (`nativeTools`): `read_file`, `view_file` and `list_dir` as `read` (with `offset`/`limit` from agy's line
-  range), `edit_file` as `edit` (several replacements in one card, the gaps between them elided as `…`), `write_file`
-  as `write`, `run_command` as `shell` (agy's summary as the description), `grep_search` as `grep`, `find_by_name` as
-  `glob`, `read_url_content` as `webfetch` and `search_web` as `websearch`. Other tools, and calls whose arguments do
-  not map cleanly, stay `agy_<tool>` with agy's own arguments. agy still runs every one of them; OpenCode only shows
-  them. Results are plain text: agy's `{"output": "…"}` wrapping is removed and line endings are normalized.
+  tool parts (`showTools`): running when agy starts the tool, completed when agy reports its result. Known agy tools
+  are shown as OpenCode's own tools, so OpenCode renders its usual cards (`nativeTools`): `read_file`, `view_file` and
+  `list_dir` as `read` (with `offset`/`limit` from agy's line range), `edit_file` as `edit` (several replacements in
+  one card, the gaps between them elided as `…`), `write_file` as `write`, `run_command` as `shell` (agy's summary as
+  the description), `grep_search` as `grep`, `find_by_name` as `glob`, `read_url_content` as `webfetch` and
+  `search_web` as `websearch`. Other tools, and calls whose arguments do not map cleanly, stay `agy_<tool>` with agy's
+  own arguments. agy still runs every one of them; OpenCode only shows them. Results are plain text: agy's
+  `{"output": "…"}` wrapping is removed and line endings are normalized.
 - **Permissions.** agy's `session/request_permission` is checked with `ctx.permission.assert` for the calling session and
   its agent, so a subagent's own rules apply. Commands are checked as `shell` (the command), edits, deletes and moves as
   `edit` (the path, relative inside the session directory), reads as `read`, searches as `grep`, fetches as `webfetch`,
@@ -116,6 +117,14 @@ Only existing directories outside the session directory are added. Writes there 
   checked against `external_directory` first. Allowed requests get agy's allow-once option; denied or rejected ones
   get its reject option. The plugin never answers "always", and never starts agy with
   `--dangerously-skip-permissions`.
+- **Messages sent during a turn.** A message sent to a session whose agy turn is running (a follow-up to a running
+  subagent, or a steering message typed in the session) reaches agy during the turn instead of after it. Once the
+  message has waited a moment, the plugin ends the current OpenCode message at the next point where no agy tool call is
+  in flight. OpenCode then delivers the message and starts the next one, which continues the same agy turn: agy is not
+  cancelled and reads the message at its next model call. A message sent as `queue` still waits for the turn's end. The
+  message that was ended early reports no usage, and the one that continues the turn reports the usage of both. If the
+  session stops or is interrupted before OpenCode continues the turn, the agy turn is cancelled at once; 60 seconds
+  without a continuation is the backstop.
 - **Cancellation.** Interrupting a turn in OpenCode sends ACP `session/cancel`. If agy has not ended the turn 10 seconds
   later, its process is stopped. Unloading the plugin stops every process: stdin is closed, then SIGTERM, then SIGKILL,
   sent to agy's whole process group.
@@ -179,6 +188,9 @@ agy is started as `agy acp --disable-telemetry`.
 - Attachments other than text and images are not forwarded.
 - OpenCode's compaction does not compact agy's session; `compactAt` and agy's own 512K compaction do (see
   [Compaction](#compaction)).
+- agy runs its own commands, so they are not in OpenCode's shell registry. A running agy command shows as a running
+  `shell` card in the transcript but not in the session's Shell tab or shell count, cannot be moved to the background or
+  stopped from there, and has no live output (agy reports a command's output only when it finishes).
 - The agy session ID is kept in memory: after OpenCode restarts, a conversation continues through the handoff rather
   than `session/resume`.
 

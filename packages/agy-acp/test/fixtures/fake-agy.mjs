@@ -5,6 +5,21 @@
 //   HANG                        streams one chunk and never ends (ignores session/cancel)
 //   CRASH                       exits in the middle of the turn
 //   /compact                    (alone) compacts: a large usage_update (FAKE_AGY_COMPACT_USED, default 600000), no text
+//   STEPS <step> <step> ...     a multi-step turn the test can pace; steps run in order, separated by spaces:
+//                                 text:<word>   an agent_message_chunk
+//                                 used:<n>      a usage_update with that context occupancy
+//                                 tool:<id>     a run_command tool_call (in_progress) with that toolCallId
+//                                 done:<id>     its tool_call_update: completed, rawOutput { output, exit_code: 0 }
+//                                 wait:<name>   waits until the file $FAKE_AGY_GATES/<name> exists (a cancel ends the turn)
+//                                 sleep:<ms>    waits that long
+//                               and logs {event: "step", step} after each step and {event: "turn-end"} when the turn ends
+//                               then it adds a chunk `steered: <texts>` (`no steering` if none arrived) and ends `end_turn`
+//                               with usage (inputTokens 100, outputTokens 20) under the turn's current request ID.
+// A session/prompt that arrives while a STEPS turn of that session runs steers it, like agy 1.5.32: the running request is
+// answered at once with `end_turn` and the usage so far (inputTokens 40, outputTokens 4), the new request's last line is
+// recorded as steering text, and the turn goes on under the new request ID. FAKE_AGY_STEER=silent never answers the
+// running request. With no turn running the prompt simply starts one. FAKE_AGY_CANCEL_DELAY=<ms> delays the `cancelled`
+// answer of a cancelled STEPS turn (the turn stops being steerable at once).
 // Anything else is echoed back as `echo: <text>` after a thought chunk; `USED=<n>` in it sets the turn's
 // usage_update.used (default 120), and `NOUSAGE` in it sends no usage_update at all.
 // Env: FAKE_AGY_RESUME=fail rejects session/resume; FAKE_AGY_IGNORE_EOF=1 keeps running after stdin closes;
@@ -12,7 +27,8 @@
 // FAKE_AGY_AUTH=fail fails session/new with agy's auth error; FAKE_AGY_COMPACT=error|refuse|slow makes /compact fail
 // with an RPC error, end with `refusal`, or wait for session/cancel.
 import { spawn } from "node:child_process"
-import { appendFileSync } from "node:fs"
+import { appendFileSync, existsSync } from "node:fs"
+import { join } from "node:path"
 import { createInterface } from "node:readline"
 
 const LOG = process.env.FAKE_AGY_LOG
@@ -74,11 +90,89 @@ const configOptions = (sessionId) => {
 }
 const cancelled = new Set()
 const cancelWaiters = new Map()
+/** The STEPS turns that are running, by session: the current request ID and the steering texts received. */
+const steerable = new Map()
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function steps(id, sessionId, script) {
+    const turn = { id, steered: [] }
+    steerable.set(sessionId, turn)
+    for (const step of script.split(" ").filter(Boolean)) {
+        const [kind, ...rest] = step.split(":")
+        const value = rest.join(":")
+        if (kind === "text") update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } })
+        else if (kind === "used") update(sessionId, { sessionUpdate: "usage_update", used: Number(value), size: 1048576 })
+        else if (kind === "tool") {
+            update(sessionId, {
+                sessionUpdate: "tool_call",
+                toolCallId: value,
+                name: "run_command",
+                title: "sleep 1",
+                kind: "other",
+                status: "in_progress",
+                rawInput: { CommandLine: "sleep 1" },
+            })
+        } else if (kind === "done") {
+            update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: value, status: "completed", rawOutput: { output: "ok", exit_code: 0 } })
+        } else if (kind === "wait" || kind === "sleep") {
+            const gate = kind === "wait" ? join(process.env.FAKE_AGY_GATES ?? ".", value) : undefined
+            const until = kind === "sleep" ? Date.now() + Number(value) : undefined
+            while (!cancelled.has(sessionId) && (gate ? !existsSync(gate) : Date.now() < until)) await sleep(10)
+        }
+        // Tests wait for these log lines to know which updates agy has sent.
+        record({ event: "step", step })
+        if (cancelled.has(sessionId)) {
+            cancelled.delete(sessionId)
+            steerable.delete(sessionId)
+            // FAKE_AGY_CANCEL_DELAY=<ms>: agy takes that long to answer the cancelled request; a prompt that arrives
+            // meanwhile starts a new turn.
+            if (process.env.FAKE_AGY_CANCEL_DELAY) await sleep(Number(process.env.FAKE_AGY_CANCEL_DELAY))
+            send({ id: turn.id, result: { stopReason: "cancelled" } })
+            return
+        }
+    }
+    update(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: `steered: ${turn.steered.length > 0 ? turn.steered.join(" | ") : "no steering"}` },
+    })
+    update(sessionId, { sessionUpdate: "usage_update", used: 150, size: 1048576 })
+    steerable.delete(sessionId)
+    record({ event: "turn-end", sessionId })
+    send({
+        id: turn.id,
+        result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 100, outputTokens: 20, thoughtTokens: 5, cachedReadTokens: 10, cachedWriteTokens: 0, totalTokens: 130 },
+        },
+    })
+}
 
 async function prompt(id, params) {
     const sessionId = params.sessionId
     const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n")
     const last = text.split("\n").filter(Boolean).at(-1) ?? ""
+    const running = steerable.get(sessionId)
+    if (running) {
+        // Steering: the running request is answered at once and the turn goes on under this one.
+        record({ event: "steer", sessionId, text: last })
+        running.steered.push(last)
+        if (process.env.FAKE_AGY_STEER !== "silent") {
+            send({
+                id: running.id,
+                result: {
+                    stopReason: "end_turn",
+                    usage: { inputTokens: 40, outputTokens: 4, thoughtTokens: 1, cachedReadTokens: 0, cachedWriteTokens: 0, totalTokens: 44 },
+                },
+            })
+        }
+        running.id = id
+        return
+    }
+    if (last.startsWith("STEPS ")) {
+        await steps(id, sessionId, last.slice("STEPS ".length))
+        return
+    }
     const noUsage = last.includes("NOUSAGE")
     if (!noUsage) update(sessionId, { sessionUpdate: "usage_update", used: 0, size: 1048576 })
     if (params.prompt.length === 1 && text === "/compact") {

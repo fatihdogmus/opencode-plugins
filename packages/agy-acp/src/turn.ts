@@ -34,6 +34,8 @@ const FINISH: Readonly<Record<string, LanguageModelV3FinishReason["unified"]>> =
     max_turn_requests: "length",
     refusal: "content-filter",
     cancelled: "other",
+    // Not agy's: the plugin ends the message early so OpenCode can deliver another one, while the agy turn goes on.
+    handover: "stop",
 }
 
 interface ToolState {
@@ -115,6 +117,12 @@ export class TurnTranslator {
 
     get contextUsed(): number | undefined {
         return this.#contextUsed
+    }
+
+    /** True when no tool call is unsettled: a point where the message can end without cutting a tool call short. */
+    get quiet(): boolean {
+        for (const tool of this.#tools.values()) if (!tool.settled) return false
+        return true
     }
 
     update(update: SessionUpdate): StreamPart[] {

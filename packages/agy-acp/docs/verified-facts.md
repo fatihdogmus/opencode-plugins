@@ -47,6 +47,18 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
 - Memory survives `/compact`: a code word from before it was recalled after it.
 - `/compact` belongs between turns: sent during a turn, it would end the running turn.
 
+### Steering and `run_command` (raw ACP probe, 2026-12-16, agy 1.5.32)
+
+- agy steers natively. A second `session/prompt` for a session whose turn is running does not fail and does not cancel.
+  The first request is answered at once with `{ stopReason: "end_turn", usage: <usage so far> }`; the turn keeps running
+  (tool calls in flight continue and `session/update` notifications keep flowing); the model sees the new prompt at its
+  next model invocation; and the second request is answered when the turn ends, with the usage of the rest. With no turn
+  running, the same `session/prompt` simply starts a new turn.
+- `run_command` sends a `tool_call` (`in_progress`) when the tool starts, then `tool_call_update` `pending` and
+  `in_progress` around the permission request, and one `tool_call_update` `completed` with
+  `rawOutput: { output, exit_code }` when it finishes (also for a non-zero exit code). There is no partial output in
+  between, so a running command has no live output.
+
 ## OpenCode
 
 - A provider whose `package` starts with `aisdk:` is served by the `aisdk` `sdk`/`language` hooks of a plugin, and its
@@ -70,6 +82,25 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
 - With the earlier 512,000 window, an automatic compaction that OpenCode ran when a new user message arrived folded
   that message into the compacted part, and the request after it held only the checkpoint; the plugin refused it as
   having no new input (seen 2026-12-11).
+- Messages sent to a running session (2026-12-16, OpenCode 2.5.1): a message sent to a running session, such as the
+  `subagent` tool's follow-up to a running child, is admitted to the session inbox with delivery `steer`. The agent loop
+  promotes steer prompts only at a step boundary, after the current model call's stream has finished; nothing aborts a
+  streaming model call. If a model call finishes with unified finish reason `stop` (and no client-side tool calls) while
+  a steer prompt is pending, the loop promotes it and makes another model call whose messages end with `[..., the
+  assistant message of the call that just finished, the new user message]`. If nothing is pending, the session goes idle
+  (a subagent child then reports its last assistant message to its parent).
+- Finish reasons and tool results (2026-12-16, OpenCode 2.5.1): unified finish reason `other` is treated as an invalid
+  provider output failure, a stream without a `finish` part is a failure, and a provider-executed `tool-call` without a
+  `tool-result` at the end of the stream fails as "Provider did not return a tool result". OpenCode passes no abort
+  signal to `doStream`: an interrupt reaches the plugin as the stream's `cancel()`.
+- Inbox events (2026-12-16, OpenCode 2.5.1): `ctx.event.subscribe({ types, signal })` carries every location's events,
+  including `session.inbox.enqueued` (`data: { sessionID, inboxID, item: { type: "user" | "synthetic" | "compaction" |
+  "move", payload, delivery: "steer" | "queue" } }`) at admission, `session.inbox.delivered` (`data: { sessionID,
+  inboxID }`) at promotion, `session.inbox.cancelled` (same data) and `session.inbox.delivery.changed` (`data: {
+  sessionID, inboxID, delivery }`). An execution spans all the model calls of a run and has its own events,
+  `session.execution.started|succeeded|failed|interrupted`, with `data: { sessionID }` (`interrupted` also has
+  `reason`); the plugin treats `succeeded`, `failed` and `interrupted` as "no further model call will take over a turn
+  that was handed over".
 
 ## End to end (this plugin, built, loaded from a project `.opencode/opencode.jsonc`, `opencode run --standalone`)
 
@@ -81,3 +112,17 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
 - An OpenCode `edit` deny rule (`blocked/*`) turned agy's `write_file` request into agy's `deny` option, and no file was
   written.
 - After each run, `pgrep -af '^\S*agy acp'` found no process.
+- Steering (2026-12-16, agy 1.5.32, OpenCode 2.5.1; a private `opencode serve` with its own config and data
+  directories, the built plugin loaded by directory path, one session on `agy/gemini-4-neon#low`): the turn ran
+  `sleep 12` three times. A message sent through `POST /api/session/<id>/prompt` 4.5 s into the first command stayed in
+  the session inbox as `steer` until that command finished 7.6 s later. The step then ended with finish `stop` (raw
+  `handover`), OpenCode delivered the message in the same instant and started the next step 2 to 3 s later, and the
+  same agy session (one `session/new`, no `session/cancel`) ran the second and third command in the next message and
+  ended with the word the message asked for. The first message reported no tokens; the second reported the turn's
+  usage.
+- Before this change (plugin 1.1.0, same versions): a follow-up sent to a running subagent 20 s into a turn of two
+  `sleep 20` commands stayed in the inbox for 39 s, until the whole agy turn had ended without it, and was answered by
+  a second agy turn.
+- Shell registry (same run): while agy's `sleep 12` ran, `GET /api/shell` listed no shell and no `shell.created` or
+  `shell.exited` event was published; the command existed only as a `shell` tool part (`executed: true`, state
+  `running`, then `completed`, no metadata).

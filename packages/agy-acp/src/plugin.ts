@@ -22,6 +22,7 @@ import { createLanguageModel, HEADERS, type ModelDependencies, type SessionConte
 import { acpArgs, readOptions } from "./options.ts"
 import { buildSystemAppend, buildTranscript, instructionsFromSystem, titleFrom, type PromptMessage, type SystemPart } from "./prompt.ts"
 import { SessionManager } from "./session-manager.ts"
+import { INBOX_EVENTS, SteerWatch } from "./steer.ts"
 
 export const PLUGIN_ID = "agy-acp"
 export const PROVIDER_NAME = "Antigravity (agy)"
@@ -32,6 +33,8 @@ const CATALOG_KEY = "catalog"
 /** A saved catalog older than this is refreshed with `agy models` in the background. */
 const CATALOG_MAX_AGE = 24 * 60 * 60_000
 const HOOK_OPTIONS = { providerID: PROVIDER_ID } as const
+/** The events that end an execution (a run with all its model calls); `data: { sessionID }`, `interrupted` also `reason`. */
+const EXECUTION_END_EVENTS = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const
 
 const COMPACTION_NOTE =
     "agy keeps the full conversation in its own session and compacts it there; nothing was sent to agy for this " +
@@ -45,6 +48,8 @@ export interface SetupOverrides {
     /** Replaces `agy models` (tests). */
     readonly readModels?: (command: string) => Promise<AgyModel[]>
     readonly stopTimings?: ModelDependencies["stopTimings"]
+    /** Replaces the handover settings (tests). */
+    readonly steer?: { readonly confirmDelay?: number; readonly handoverGrace?: number }
 }
 
 export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {}): Promise<() => Promise<void>> {
@@ -137,8 +142,45 @@ export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {})
           }
         : undefined
 
+    // A message sent to a session while its agy turn runs reaches agy through a handover; see `language-model.ts`.
+    const steers = new SteerWatch(overrides.steer?.confirmDelay === undefined ? {} : { confirmDelay: overrides.steer.confirmDelay })
+    const subscription = new AbortController()
+    let disposed = false
+
+    // An execution spans every model call of a run. When one ends while an agy turn is still carried over, no model call
+    // will take the turn over any more (the user interrupted, the run failed, or the waiting message was withdrawn).
+    function executionEnded(event: unknown): void {
+        const { type, data } = (event ?? {}) as { type?: unknown; data?: { sessionID?: unknown; reason?: unknown } }
+        if (typeof type !== "string" || !(EXECUTION_END_EVENTS as readonly string[]).includes(type)) return
+        if (typeof data?.sessionID !== "string") return
+        try {
+            const session = manager.get(data.sessionID)
+            if (!session?.carrying || !session.cancelCarried()) return
+            const why = type.slice("session.execution.".length) + (typeof data.reason === "string" ? ` (${data.reason})` : "")
+            log(`the session ${why} before OpenCode continued its agy turn; the turn was cancelled`)
+        } catch (error) {
+            log("could not cancel the agy turn of a session whose execution ended", error)
+        }
+    }
+
+    const listening = (async () => {
+        try {
+            const events = ctx.event.subscribe({ types: [...INBOX_EVENTS, ...EXECUTION_END_EVENTS], signal: subscription.signal })
+            for await (const event of events) {
+                steers.observe(event)
+                executionEnded(event)
+            }
+        } catch (error) {
+            if (!disposed) log("could not follow the session inbox; messages sent during a turn will wait for its end", error)
+            return
+        }
+        if (!disposed) log("the session inbox stream ended; messages sent during a turn will wait for its end")
+    })()
+
     const deps: ModelDependencies = {
         ...(trace ? { trace } : {}),
+        steers,
+        ...(overrides.steer?.handoverGrace === undefined ? {} : { handoverGrace: overrides.steer.handoverGrace }),
         manager,
         launch: { command: options.agyPath, args: acpArgs(options), cwd: ctx.location.directory },
         clientVersion: CLIENT_VERSION,
@@ -214,6 +256,9 @@ export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {})
     }
 
     return async () => {
+        disposed = true
+        subscription.abort()
+        await listening
         await Promise.all(registrations.map((registration) => registration.dispose().catch(() => undefined)))
         await manager.closeAll()
         await catalogWrites

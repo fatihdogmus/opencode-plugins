@@ -1,13 +1,14 @@
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
-import { mkdirSync } from "node:fs"
+import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { liveProcessCount } from "../src/agy-process.ts"
 import { FALLBACK_MODELS, groupCatalog } from "../src/catalog.ts"
 import { createLanguageModel, HEADERS, type ModelDependencies, type PermissionAssert, type SessionContext } from "../src/language-model.ts"
 import { SessionManager } from "../src/session-manager.ts"
-import { collect, fakeLaunch, keepAlive, pidAlive, readLog, received, tempDir, textOf, waitFor } from "./helpers.ts"
+import { SteerWatch } from "../src/steer.ts"
+import { collect, fakeLaunch, keepAlive, pidAlive, readLog, received, stepsSeen, steersSeen, tempDir, textOf, waitFor } from "./helpers.ts"
 
 const catalog = new Map(groupCatalog(FALLBACK_MODELS).map((model) => [model.id, model]))
 
@@ -17,6 +18,11 @@ interface Harness {
     readonly log: string
     readonly cwd: string
     readonly asserts: Parameters<PermissionAssert>[0][]
+    readonly traces: { event: string; data: Record<string, unknown> }[]
+    /** The watch the deps use; set with the `steer` option. */
+    readonly steers: SteerWatch | undefined
+    /** Lets the fake's `wait:<name>` step go on. */
+    release(name: string): void
 }
 
 function harness(
@@ -26,22 +32,33 @@ function harness(
         idleTimeout?: number
         context?: Partial<SessionContext>
         assert?: PermissionAssert
+        /** Gives the model a `SteerWatch` with this confirmation delay (ms). */
+        steer?: { confirmDelay: number; handoverGrace?: number }
+        compactAt?: number
     } = {},
 ): Harness {
     const dir = tempDir()
     const log = join(dir, "agy.log")
     const cwd = join(dir, "project")
+    const gates = join(dir, "gates")
     mkdirSync(cwd)
+    mkdirSync(gates)
     const manager = new SessionManager({ idleTimeout: options.idleTimeout ?? 0 })
     const asserts: Parameters<PermissionAssert>[0][] = []
+    const traces: Harness["traces"] = []
+    const steers = options.steer ? new SteerWatch({ confirmDelay: options.steer.confirmDelay }) : undefined
     const deps: ModelDependencies = {
         manager,
-        launch: fakeLaunch(log, cwd, options.env),
+        launch: fakeLaunch(log, cwd, { FAKE_AGY_GATES: gates, ...options.env }),
         clientVersion: "test",
         handoffLimit: 10_000,
         showTools: true,
         stopTimings: { graceful: 300, terminate: 300 },
         cancelGrace: 300,
+        ...(steers ? { steers } : {}),
+        ...(options.steer?.handoverGrace !== undefined ? { handoverGrace: options.steer.handoverGrace } : {}),
+        ...(options.compactAt !== undefined ? { compactAt: options.compactAt } : {}),
+        trace: (event, data) => void traces.push({ event, data }),
         model: (id) => catalog.get(id),
         resolveContext: async () => ({ cwd, additionalDirectories: [], paths: { directory: cwd, internal: [cwd] }, ...options.context }),
         assert: async (input) => {
@@ -54,7 +71,7 @@ function harness(
         await manager.closeAll()
         release()
     })
-    return { deps, manager, log, cwd, asserts }
+    return { deps, manager, log, cwd, asserts, traces, steers, release: (name) => writeFileSync(join(gates, name), "") }
 }
 
 const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
@@ -295,4 +312,218 @@ test("a sign-in problem surfaces as a clear error", async (t) => {
     const pid = readLog(h.log).find((entry) => entry.event === "start")!.pid
     await waitFor(() => !pidAlive(pid), 3000, "the failed agy to exit")
     assert.equal(h.manager.get("ses_auth"), undefined)
+})
+
+// --- A message sent while the turn runs: the handover ---
+
+const inbox = (inboxID: string, delivery: string, sessionID: string, type = "user") => ({
+    type: "session.inbox.enqueued",
+    data: { sessionID, inboxID, item: { type, payload: {}, delivery } },
+})
+const promoted = (inboxID: string, sessionID: string) => ({ type: "session.inbox.delivered", data: { sessionID, inboxID } })
+const withdrawn = (inboxID: string, sessionID: string) => ({ type: "session.inbox.cancelled", data: { sessionID, inboxID } })
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+type Part = Record<string, any>
+
+/** Reads a stream to its end in the background and says whether it has ended. */
+function drain(stream: ReadableStream<unknown>): { state: { ended: boolean }; parts: Promise<Part[]> } {
+    const state = { ended: false }
+    const parts = collect(stream).then((all) => {
+        state.ended = true
+        return all as Part[]
+    })
+    return { state, parts }
+}
+
+const toolIds = (parts: readonly Part[], type: "tool-call" | "tool-result") => parts.filter((part) => part.type === type).map((part) => part.toolCallId)
+
+test("a steer message due while a tool runs hands the turn over once the tool settles, and the next call continues the same agy turn", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const script = "STEPS text:a tool:t1 wait:g1 done:t1 text:b wait:g2 text:c"
+    const first = drain((await model.doStream(call([user(script)], headers("ses_h")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("tool:t1"), 3000, "the tool call")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_h"))
+    await pause(150)
+    assert.equal(first.state.ended, false, "a tool call is in flight: the message cannot end yet")
+    h.release("g1")
+    const parts1 = await first.parts
+
+    // Stream 1 ends cleanly: a normal stop, nothing reported as unfinished, the tool call and its result both in it.
+    assert.deepEqual(parts1.at(-1)!.finishReason, { unified: "stop", raw: "handover" })
+    assert.equal(parts1.at(-1)!.usage.inputTokens.total, undefined, "no usage is reported for the handed-over message")
+    assert.deepEqual(toolIds(parts1, "tool-call"), ["t1"])
+    assert.deepEqual(toolIds(parts1, "tool-result"), ["t1"])
+    assert.ok(!parts1.some((part) => part.type === "tool-result" && /Not finished/.test(String(part.result))))
+    assert.equal(textOf(parts1 as never), "a")
+    const session = h.manager.get("ses_h")!
+    assert.deepEqual(
+        h.traces.filter((entry) => entry.event === "turn.handover").map((entry) => entry.data),
+        [{ sessionID: "ses_h", acpSessionId: session.id }],
+    )
+    assert.equal(received(h.log, "session/cancel").length, 0, "agy was not cancelled")
+
+    // OpenCode promotes the message and calls again: only the new text goes to agy, and it steers the running turn.
+    h.steers!.observe(promoted("inb_1", "ses_h"))
+    const second = drain((await model.doStream(call([user(script), assistant("a"), user("steer text")], headers("ses_h")))).stream)
+    await waitFor(() => steersSeen(h.log) === 1, 3000, "agy to take the steering")
+    h.release("g2")
+    const parts2 = await second.parts
+    assert.deepEqual(parts2.at(-1)!.finishReason, { unified: "stop", raw: "end_turn" })
+    // The usage of the whole turn: the answer to the first request (40/4) and the end of the turn (100/20).
+    assert.equal(parts2.at(-1)!.usage.inputTokens.noCache, 140)
+    assert.equal(parts2.at(-1)!.usage.outputTokens.total, 24)
+
+    const prompts = received(h.log, "session/prompt")
+    assert.deepEqual(prompts.map((entry) => entry.params.prompt), [[{ type: "text", text: script }], [{ type: "text", text: "steer text" }]])
+    assert.equal(received(h.log, "session/cancel").length, 0)
+    assert.equal(received(h.log, "session/new").length, 1)
+    assert.equal(h.manager.get("ses_h"), session, "the same agy session")
+    assert.ok(readLog(h.log).some((entry) => (entry as { event: string; text?: string }).event === "steer" && (entry as { text?: string }).text === "steer text"))
+
+    // Nothing lost or repeated across the two messages.
+    const emitted = script.split(" ").filter((step) => step.startsWith("text:")).map((step) => step.slice(5)).join("") + "steered: steer text"
+    assert.equal(textOf(parts1 as never) + textOf(parts2 as never), emitted)
+    assert.deepEqual([...toolIds(parts1, "tool-call"), ...toolIds(parts2, "tool-call")], ["t1"])
+    assert.deepEqual([...toolIds(parts1, "tool-result"), ...toolIds(parts2, "tool-result")], ["t1"])
+})
+
+test("a steer message due while nothing runs ends the message at once", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const first = drain((await model.doStream(call([user("STEPS text:a wait:g1 text:b")], headers("ses_q")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_q", "synthetic"))
+    const parts1 = await first.parts
+    assert.equal(parts1.at(-1)!.finishReason.raw, "handover")
+    // A turn that ends by itself meanwhile is picked up by the next call.
+    h.release("g1")
+    await waitFor(() => readLog(h.log).some((entry) => entry.event === "turn-end"), 3000, "the turn to end")
+    h.steers!.observe(promoted("inb_1", "ses_q"))
+    const parts2 = await collect((await model.doStream(call([user("STEPS text:a wait:g1 text:b"), assistant("a"), user("more")], headers("ses_q")))).stream)
+    assert.equal(textOf(parts2 as never), "bsteered: no steeringecho: more")
+    assert.equal((parts2.at(-1) as Part).usage.inputTokens.noCache, 200)
+})
+
+test("without a due steer message the turn runs as before, in one message", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const first = drain((await model.doStream(call([user("STEPS text:a tool:t1 wait:g1 done:t1 text:b")], headers("ses_n")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("tool:t1"), 3000, "the tool call")
+    // A queued message waits for the turn's end; a compaction or a move is not a message.
+    h.steers!.observe(inbox("inb_q", "queue", "ses_n"))
+    h.steers!.observe(inbox("inb_c", "steer", "ses_n", "compaction"))
+    await pause(150)
+    assert.equal(first.state.ended, false)
+    h.release("g1")
+    const parts = await first.parts
+    assert.deepEqual(parts.at(-1)!.finishReason, { unified: "stop", raw: "end_turn" })
+    assert.equal(textOf(parts as never), "absteered: no steering")
+    assert.deepEqual(toolIds(parts, "tool-result"), ["t1"])
+    assert.equal(received(h.log, "session/prompt").length, 1)
+    assert.equal(h.traces.filter((entry) => entry.event === "turn.handover").length, 0)
+})
+
+test("a steer message delivered or cancelled before the confirmation delay causes no handover", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 150 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const first = drain((await model.doStream(call([user("STEPS text:a wait:g1 text:b")], headers("ses_d")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_d"))
+    h.steers!.observe(inbox("inb_2", "steer", "ses_d"))
+    await pause(20)
+    h.steers!.observe(promoted("inb_1", "ses_d"))
+    h.steers!.observe(withdrawn("inb_2", "ses_d"))
+    await pause(300)
+    assert.equal(first.state.ended, false)
+    h.release("g1")
+    const parts = await first.parts
+    assert.deepEqual(parts.at(-1)!.finishReason, { unified: "stop", raw: "end_turn" })
+    assert.equal(textOf(parts as never), "absteered: no steering")
+    assert.equal(received(h.log, "session/prompt").length, 1)
+})
+
+test("a steer message of another session does not hand over this turn", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const first = drain((await model.doStream(call([user("STEPS text:a wait:g1 text:b")], headers("ses_o")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_other"))
+    await pause(120)
+    assert.equal(first.state.ended, false)
+    h.release("g1")
+    assert.equal((await first.parts).at(-1)!.finishReason.raw, "end_turn")
+})
+
+test("/compact is not sent while a handed-over turn is carried", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 }, compactAt: 1000 })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const script = "STEPS used:5000 text:a wait:g1 text:b"
+    const first = drain((await model.doStream(call([user(script)], headers("ses_k")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_k"))
+    assert.equal((await first.parts).at(-1)!.finishReason.raw, "handover")
+    h.steers!.observe(promoted("inb_1", "ses_k"))
+
+    // The conversation is over the threshold, but the turn is still running in agy.
+    const second = drain((await model.doStream(call([user(script), assistant("a"), user("steer text")], headers("ses_k")))).stream)
+    await waitFor(() => steersSeen(h.log) === 1, 3000, "agy to take the steering")
+    h.release("g1")
+    const parts2 = await second.parts
+    assert.equal(textOf(parts2 as never), "bsteered: steer text")
+    assert.deepEqual(received(h.log, "session/prompt").map((entry) => entry.params.prompt[0].text), [script, "steer text"])
+    assert.equal(h.traces.filter((entry) => entry.event === "compact").length, 0)
+})
+
+test("an interrupt before the next message sends its prompt cancels the carried agy turn at once", async (t) => {
+    // The handover grace is far away: only the interrupt can cancel in time.
+    const h = harness(t, { steer: { confirmDelay: 30, handoverGrace: 30_000 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const script = "STEPS text:a wait:never"
+    const first = drain((await model.doStream(call([user(script)], headers("ses_i")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_i"))
+    assert.equal((await first.parts).at(-1)!.finishReason.raw, "handover")
+    assert.equal(received(h.log, "session/cancel").length, 0)
+
+    // OpenCode starts the next call, but the user interrupts before the prompt can be sent.
+    h.steers!.observe(promoted("inb_1", "ses_i"))
+    const abort = new AbortController()
+    abort.abort()
+    const second = await model.doStream(call([user(script), assistant("a"), user("steer text")], headers("ses_i"), abort.signal))
+    await collect(second.stream)
+    await waitFor(() => received(h.log, "session/cancel").length === 1, 2000, "session/cancel")
+    assert.equal(received(h.log, "session/prompt").length, 1, "agy never received the second prompt")
+})
+
+test("the steer watch is stopped when the stream ends, fails to start, or is cancelled", async (t) => {
+    const h = harness(t)
+    let started = 0
+    let stopped = 0
+    const spy = {
+        watch: () => {
+            started += 1
+            return { due: false, stop: () => void (stopped += 1) }
+        },
+    } as unknown as SteerWatch
+    const model = createLanguageModel("gemini-4-neon", { ...h.deps, steers: spy })
+
+    await collect((await model.doStream(call([user("hi")], headers("ses_w1")))).stream)
+    assert.deepEqual([started, stopped], [1, 1])
+
+    // A model agy does not offer: configuring the session fails after the watch started.
+    const unknown = createLanguageModel("no-such-model", { ...h.deps, steers: spy })
+    await assert.rejects(Promise.resolve(unknown.doStream(call([user("hi")], headers("ses_w2")))), /does not offer/)
+    assert.deepEqual([started, stopped], [2, 2])
+
+    const { stream } = await model.doStream(call([user("SLOW")], headers("ses_w3")))
+    const reader = stream.getReader()
+    for (;;) {
+        const { value } = await reader.read()
+        if (value?.type === "text-delta") break
+    }
+    await reader.cancel()
+    // Stopped at once, not only when agy ends the cancelled turn.
+    assert.deepEqual([started, stopped], [3, 3])
 })

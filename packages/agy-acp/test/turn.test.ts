@@ -54,6 +54,36 @@ test("agy tool calls show as provider-executed calls with results; unfinished on
     assert.deepEqual((end.at(-1) as { finishReason: unknown }).finishReason, { unified: "other", raw: "cancelled" })
 })
 
+test("quiet is false while a tool call is unsettled and true again once it completes or fails", () => {
+    const translator = new TurnTranslator()
+    assert.equal(translator.quiet, true)
+    translator.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } })
+    assert.equal(translator.quiet, true, "text does not count")
+    translator.update({ sessionUpdate: "tool_call", toolCallId: "a", name: "run_command", status: "in_progress" })
+    assert.equal(translator.quiet, false)
+    translator.update({ sessionUpdate: "tool_call", toolCallId: "b", name: "run_command", status: "in_progress" })
+    translator.update({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "pending" })
+    assert.equal(translator.quiet, false, "a non-final update does not settle it")
+    translator.update({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed" })
+    assert.equal(translator.quiet, false, "b is still running")
+    translator.update({ sessionUpdate: "tool_call_update", toolCallId: "b", status: "failed" })
+    assert.equal(translator.quiet, true)
+    // A tool call that reports `completed` in its first update is settled at once.
+    translator.update({ sessionUpdate: "tool_call", toolCallId: "c", name: "read_file", status: "completed" })
+    assert.equal(translator.quiet, true)
+})
+
+test("a handover finishes the message as a normal stop with raw handover and unknown usage", () => {
+    const translator = new TurnTranslator()
+    translator.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "so far" } })
+    const parts = translator.finish({ stopReason: "handover" })
+    assert.deepEqual(parts.map((part) => part.type), ["text-end", "finish"])
+    const finish = parts.at(-1) as { finishReason: unknown; usage: { inputTokens: { total: unknown }; outputTokens: { total: unknown } } }
+    assert.deepEqual(finish.finishReason, { unified: "stop", raw: "handover" })
+    assert.equal(finish.usage.inputTokens.total, undefined)
+    assert.equal(finish.usage.outputTokens.total, undefined)
+})
+
 test("agy's { output } wrapping of rawOutput becomes plain text with \\n line endings", () => {
     const translator = new TurnTranslator()
     translator.update({ sessionUpdate: "tool_call", toolCallId: "c", name: "run_command", status: "in_progress", rawInput: { CommandLine: "ls" } })
