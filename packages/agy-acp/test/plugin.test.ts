@@ -8,7 +8,7 @@ import { liveProcessCount } from "../src/agy-process.ts"
 import type { AgyModel } from "../src/catalog.ts"
 import { HEADERS } from "../src/language-model.ts"
 import { PROVIDER_NAME, PROVIDER_PACKAGE, setup } from "../src/plugin.ts"
-import { collect, FAKE_AGY, keepAlive, pidAlive, readLog, received, tempDir, textOf, waitFor } from "./helpers.ts"
+import { collect, FAKE_AGY, keepAlive, pidAlive, readLog, received, stepsSeen, tempDir, textOf, waitFor } from "./helpers.ts"
 
 type Callback = (input: any) => unknown
 
@@ -18,6 +18,12 @@ interface FakeContext {
     readonly providers: { info: any; models: any[] }[]
     readonly storage: Map<string, unknown>
     readonly asserts: any[]
+    /** The options of every `event.subscribe` call. */
+    readonly subscriptions: { types?: string[]; signal?: AbortSignal }[]
+    /** Sends an event to the open subscriptions. */
+    push(event: unknown): void
+    /** Number of subscription loops that have finished. */
+    ended: number
     reloads: number
     disposed: number
 }
@@ -30,14 +36,24 @@ function fakeContext(input: {
     worktrees?: string[]
     messages?: unknown[]
     deny?: (input: any) => boolean
+    /** `event.subscribe` throws, or returns a stream that ends at once. */
+    events?: "throw" | "end"
 }): FakeContext {
     const hooks: FakeContext["hooks"] = new Map()
     const storage = new Map<string, unknown>()
+    const queue: unknown[] = []
+    let wake: (() => void) | undefined
     const state: FakeContext = {
         hooks,
         providers: [],
         storage,
         asserts: [],
+        subscriptions: [],
+        push: (event) => {
+            queue.push(event)
+            wake?.()
+        },
+        ended: 0,
         reloads: 0,
         disposed: 0,
         ctx: undefined as never,
@@ -84,6 +100,29 @@ function fakeContext(input: {
                 ...input.session,
             }),
             context: async () => input.messages ?? [],
+        },
+        event: {
+            subscribe: (options: { types?: string[]; signal?: AbortSignal }) => {
+                if (input.events === "throw") throw new Error("no event stream")
+                state.subscriptions.push(options)
+                return {
+                    async *[Symbol.asyncIterator]() {
+                        try {
+                            while (input.events !== "end" && !options.signal?.aborted) {
+                                if (queue.length > 0) yield queue.shift()
+                                else {
+                                    await new Promise<void>((resolve) => {
+                                        wake = resolve
+                                        options.signal?.addEventListener("abort", () => resolve(), { once: true })
+                                    })
+                                }
+                            }
+                        } finally {
+                            state.ended += 1
+                        }
+                    },
+                }
+            },
         },
         agent: { get: async () => ({ location: { directory: input.directory }, data: input.agent ?? {} }) },
         worktree: { list: async () => (input.worktrees ?? []).map((directory) => ({ directory })) },
@@ -283,4 +322,153 @@ test("a subagent session runs on agy with its role prompt, instructions, extra r
     await waitFor(() => !pidAlive(pid), 3000, "agy to exit on unload")
     assert.equal(liveProcessCount(), 0)
     assert.equal(state.disposed, 8, "every registration is disposed")
+})
+
+test("setup follows the session inbox: a steer message hands over a running turn, and dispose ends the subscription", async (t) => {
+    const root = tempDir()
+    const project = join(root, "main")
+    const gates = join(root, "gates")
+    for (const dir of [project, gates]) mkdirSync(dir)
+    const log = join(root, "agy.log")
+    withEnv(t, { FAKE_AGY_LOG: log, FAKE_AGY_GATES: gates })
+    const release = keepAlive()
+    t.after(release)
+    const state = fakeContext({ directory: project, options: { agyPath: fakeAgyBin(root) } })
+    const cleanup = await setup(state.ctx, { readModels: never, stopTimings: { graceful: 300, terminate: 300 }, steer: { confirmDelay: 30 } })
+
+    assert.equal(state.subscriptions.length, 1)
+    assert.deepEqual(state.subscriptions[0]!.types, [
+        "session.inbox.enqueued",
+        "session.inbox.delivered",
+        "session.inbox.cancelled",
+        "session.inbox.delivery.changed",
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+    ])
+    assert.equal(state.subscriptions[0]!.signal?.aborted, false)
+
+    const request = await run(state, "session.model.request", {
+        sessionID: "ses_steer",
+        agent: "build",
+        kind: "primary",
+        model: { id: "gemini-4-neon", providerID: "agy" },
+        headers: {},
+    })
+    const language = await run(state, "aisdk.language", { model: { id: "gemini-4-neon" }, sdk: {}, options: {} })
+    const prompt = [{ role: "user", content: [{ type: "text", text: "STEPS text:a wait:g1 text:b" }] }]
+    const { stream } = await language.language.doStream({ prompt, headers: request.headers })
+    const parts = collect(stream)
+    await waitFor(() => stepsSeen(log).includes("text:a"), 3000, "the first chunk")
+    // The event arrives through the plugin's own subscription, like OpenCode's.
+    state.push({
+        type: "session.inbox.enqueued",
+        data: { sessionID: "ses_steer", inboxID: "inb_1", item: { type: "user", payload: {}, delivery: "steer" } },
+    })
+    const finish = ((await parts) as any[]).at(-1)
+    assert.deepEqual(finish.finishReason, { unified: "stop", raw: "handover" })
+    assert.equal(received(log, "session/cancel").length, 0)
+
+    const pid = readLog(log).find((entry) => entry.event === "start")!.pid
+    await cleanup()
+    assert.equal(state.subscriptions[0]!.signal?.aborted, true)
+    assert.equal(state.ended, 1, "the subscription loop finished")
+    await waitFor(() => !pidAlive(pid), 3000, "agy to exit on unload")
+})
+
+/** A plugin on the fake agy, and a way to start a turn on a session through its hooks. */
+async function execution(t: TestContext) {
+    const root = tempDir()
+    const project = join(root, "main")
+    const gates = join(root, "gates")
+    for (const dir of [project, gates]) mkdirSync(dir)
+    const log = join(root, "agy.log")
+    withEnv(t, { FAKE_AGY_LOG: log, FAKE_AGY_GATES: gates })
+    const release = keepAlive()
+    t.after(release)
+    const state = fakeContext({ directory: project, options: { agyPath: fakeAgyBin(root) } })
+    // The handover grace is far away, so only an execution event can cancel in time.
+    const cleanup = await setup(state.ctx, {
+        readModels: never,
+        stopTimings: { graceful: 300, terminate: 300 },
+        steer: { confirmDelay: 30, handoverGrace: 30_000 },
+    })
+    t.after(cleanup)
+    const language = await run(state, "aisdk.language", { model: { id: "gemini-4-neon" }, sdk: {}, options: {} })
+    const start = async (sessionID: string, script: string) => {
+        const request = await run(state, "session.model.request", {
+            sessionID,
+            agent: "build",
+            kind: "primary",
+            model: { id: "gemini-4-neon", providerID: "agy" },
+            headers: {},
+        })
+        const prompt = [{ role: "user", content: [{ type: "text", text: script }] }]
+        const { stream } = await language.language.doStream({ prompt, headers: request.headers })
+        return collect(stream) as Promise<any[]>
+    }
+    const steer = (sessionID: string) =>
+        state.push({ type: "session.inbox.enqueued", data: { sessionID, inboxID: `inb_${sessionID}`, item: { type: "user", payload: {}, delivery: "steer" } } })
+    const gate = (name: string) => writeFileSync(join(gates, name), "")
+    return { state, log, start, steer, gate }
+}
+
+for (const type of ["interrupted", "succeeded", "failed"] as const) {
+    test(`session.execution.${type} cancels the agy turn that was handed over, at once`, async (t) => {
+        const { state, log, start, steer } = await execution(t)
+        const parts = start("ses_e", "STEPS text:a wait:never")
+        await waitFor(() => stepsSeen(log).includes("text:a"), 3000, "the first chunk")
+        steer("ses_e")
+        assert.equal(((await parts).at(-1) as any).finishReason.raw, "handover")
+        assert.equal(received(log, "session/cancel").length, 0)
+
+        // Nobody takes the turn over: the execution ends.
+        state.push({ type: `session.execution.${type}`, data: type === "interrupted" ? { sessionID: "ses_e", reason: "user" } : { sessionID: "ses_e" } })
+        await waitFor(() => received(log, "session/cancel").length === 1, 2000, "session/cancel")
+        // A second end event does not cancel again.
+        state.push({ type: `session.execution.${type}`, data: { sessionID: "ses_e" } })
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        assert.equal(received(log, "session/cancel").length, 1)
+    })
+}
+
+test("an execution end sends no cancel for a session that is not carrying a turn, or unknown", async (t) => {
+    const { state, log, start, gate } = await execution(t)
+    const parts = start("ses_run", "STEPS text:a wait:g1 text:b")
+    await waitFor(() => stepsSeen(log).includes("text:a"), 3000, "the first chunk")
+    // An attached turn is still running; the other session has no agy session at all.
+    for (const type of ["succeeded", "failed", "interrupted"]) {
+        state.push({ type: `session.execution.${type}`, data: { sessionID: "ses_run" } })
+        state.push({ type: `session.execution.${type}`, data: { sessionID: "ses_unknown" } })
+    }
+    state.push({ type: "session.execution.interrupted" })
+    state.push({ type: "session.execution.interrupted", data: null })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(received(log, "session/cancel").length, 0)
+    gate("g1")
+    const finish = ((await parts) as any[]).at(-1)
+    assert.deepEqual(finish.finishReason, { unified: "stop", raw: "end_turn" })
+    assert.equal(received(log, "session/cancel").length, 0)
+})
+
+test("when the inbox events cannot be followed it is logged once and the plugin keeps working", async (t) => {
+    const warnings: string[] = []
+    t.mock.method(console, "warn", (message: string) => void warnings.push(String(message)))
+    for (const events of ["throw", "end"] as const) {
+        warnings.length = 0
+        const state = fakeContext({ directory: tempDir(), events })
+        const cleanup = await setup(state.ctx, { readModels: never })
+        await waitFor(() => warnings.length > 0, 2000, "the warning")
+        await cleanup()
+        assert.equal(warnings.filter((message) => /messages sent during a turn will wait/.test(message)).length, 1, events)
+        assert.equal(state.providers.length, 1, "the provider is still registered")
+    }
+})
+
+test("an ordinary dispose is not logged as a lost inbox stream", async (t) => {
+    const warnings: string[] = []
+    t.mock.method(console, "warn", (message: string) => void warnings.push(String(message)))
+    const state = fakeContext({ directory: tempDir() })
+    await (await setup(state.ctx, { readModels: never }))()
+    assert.deepEqual(warnings, [])
 })

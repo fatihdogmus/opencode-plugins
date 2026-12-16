@@ -6,6 +6,7 @@ import { resolveEffort, type CatalogModel, PROVIDER_ID } from "./catalog.ts"
 import { permissionChecks, selectOption, type PathContext, type PermissionOutcome, type PermissionRequest } from "./permission.ts"
 import { buildHandoff, readTurnInput, type ContentBlock, type PromptMessage } from "./prompt.ts"
 import type { SessionManager } from "./session-manager.ts"
+import type { SteerWatch } from "./steer.ts"
 import { sumUsage, TurnTranslator, type PromptResponse } from "./turn.ts"
 import type { AgyLaunch, StopTimings } from "./agy-process.ts"
 
@@ -42,6 +43,10 @@ export interface ModelDependencies {
     readonly stopTimings?: StopTimings
     /** How long agy gets to end a cancelled turn before its process is stopped, in ms. */
     readonly cancelGrace?: number
+    /** How long a turn handed over to the next message waits for it before agy is told to cancel the turn, in ms. */
+    readonly handoverGrace?: number
+    /** Tells which sessions have a steer message waiting; without it a message sent during a turn waits for the turn's end. */
+    readonly steers?: SteerWatch
     /** Context occupancy (tokens) at which `/compact` runs before the turn; `0` or unset disables. */
     readonly compactAt?: number
     /** The catalog entry for a base model ID, if agy lists it. */
@@ -251,6 +256,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                     }),
                 ...(deps.log ? { log: deps.log } : {}),
                 ...(deps.stopTimings ? { stopTimings: deps.stopTimings } : {}),
+                ...(deps.handoverGrace !== undefined ? { handoverGrace: deps.handoverGrace } : {}),
             })
             deps.trace?.("session.open", {
                 sessionID,
@@ -271,6 +277,9 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
         })
         const { session, fresh } = lease
         let blocks: ContentBlock[] = input.blocks
+        // A message sent to the session while this turn runs: once it has waited a moment, the turn is handed over.
+        let handOver = () => {}
+        const steer = deps.steers?.watch(sessionID, () => handOver())
         try {
             await session.configure("model", catalogModel?.id ?? modelId)
             if (effort) await session.configure("thought_level", effort)
@@ -279,6 +288,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                 if (handoff) blocks = [{ type: "text", text: handoff }, ...blocks]
             }
         } catch (error) {
+            steer?.stop()
             options.abortSignal?.removeEventListener("abort", forwardAbort)
             lease.release()
             throw error
@@ -286,6 +296,8 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
 
         const translator = new TurnTranslator({ showTools: deps.showTools, nativeTools: deps.nativeTools ?? true })
         let consumerGone = false
+        // Set once the user's own prompt was sent: never during `/compact`, which is not the user's turn.
+        let promptSent = false
         const stream = new ReadableStream<LanguageModelV3StreamPart>({
             start(controller) {
                 const emit = (parts: LanguageModelV3StreamPart[]) => {
@@ -296,11 +308,34 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                     if (!consumerGone) controller.close()
                 }
                 emit([{ type: "stream-start", warnings: [] }])
+                // Ends this message while agy goes on with the turn, so OpenCode can deliver the waiting message now. Only
+                // where no agy tool call is in flight: a tool part left open would be reported as not finished.
+                handOver = () => {
+                    if (steer?.due && promptSent && translator.quiet && !turn.signal.aborted) session.detach()
+                }
                 const run = async (): Promise<PromptResponse> => {
-                    const compactUsage = await compactIfNeeded({ session, lease, compactAt: deps.compactAt, signal: turn.signal, emit, sessionID, deps })
+                    // A turn carried over from the last message still has updates buffered, and `/compact` would end it.
+                    const compactUsage = session.carrying
+                        ? undefined
+                        : await compactIfNeeded({ session, lease, compactAt: deps.compactAt, signal: turn.signal, emit, sessionID, deps })
                     // Aborted during the compaction: the user's prompt is never sent.
-                    if (turn.signal.aborted) return { stopReason: "cancelled", usage: compactUsage }
-                    const response = await session.prompt(blocks, (update) => emit(translator.update(update)), turn.signal, deps.cancelGrace)
+                    if (turn.signal.aborted) {
+                        // A turn carried over from the last message must not run on: nothing will take it over now.
+                        session.cancelCarried(deps.cancelGrace)
+                        return { stopReason: "cancelled", usage: compactUsage }
+                    }
+                    const sending = session.prompt(
+                        blocks,
+                        (update) => {
+                            emit(translator.update(update))
+                            handOver()
+                        },
+                        turn.signal,
+                        deps.cancelGrace,
+                    )
+                    promptSent = true
+                    handOver()
+                    const response = await sending
                     // Only a normal turn's usage_update tells how full the conversation is.
                     if (translator.contextUsed !== undefined) lease.setContextUsed(translator.contextUsed)
                     // The turn's usage includes the `/compact` call that ran before it.
@@ -309,6 +344,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                 run()
                     .then(
                         (response) => {
+                            if (response.stopReason === "handover") deps.trace?.("turn.handover", { sessionID, acpSessionId: session.id })
                             deps.trace?.("turn.end", {
                                 sessionID,
                                 model: catalogModel?.id ?? modelId,
@@ -327,12 +363,14 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                         },
                     )
                     .finally(() => {
+                        steer?.stop()
                         options.abortSignal?.removeEventListener("abort", forwardAbort)
                         lease.release()
                     })
             },
             cancel() {
                 consumerGone = true
+                steer?.stop()
                 turn.abort()
             },
         })

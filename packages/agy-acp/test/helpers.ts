@@ -27,6 +27,20 @@ export interface LogEntry {
     readonly childPid?: number
     readonly argv?: string[]
     readonly cwd?: string
+    /** A STEPS step the fake has executed (`event: "step"`). */
+    readonly step?: string
+}
+
+/** How many prompts the fake has taken as steering of a running STEPS turn. */
+export function steersSeen(path: string): number {
+    return readLog(path).filter((entry) => entry.event === "steer").length
+}
+
+/** The STEPS steps the fake has executed so far, in order. */
+export function stepsSeen(path: string): string[] {
+    return readLog(path)
+        .filter((entry) => entry.event === "step")
+        .map((entry) => entry.step!)
 }
 
 export function readLog(path: string): LogEntry[] {
