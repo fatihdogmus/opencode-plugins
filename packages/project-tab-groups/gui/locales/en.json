@@ -1,0 +1,14 @@
+{
+  "title": "Project tab groups",
+  "command.group": "Tabs",
+  "command.switch": "Switch tab by project…",
+  "command.sort": "Group tabs by project now",
+  "command.autoSort": "Toggle automatic tab grouping by project",
+  "switch.title": "Open tabs by project",
+  "switch.placeholder": "Search tabs",
+  "group.other": "Other",
+  "tab.untitled": "Untitled session",
+  "tab.draft": "New session",
+  "settings.autoSort": "Keep tabs grouped by project",
+  "settings.autoSort.description": "Moves each tab next to the other tabs of its project, in the order of each project's first tab."
+}

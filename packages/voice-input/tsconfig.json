@@ -8,19 +8,9 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "lib": [
-      "ES2022",
-      "DOM",
-      "DOM.Iterable"
-    ],
-    "types": [
-      "node"
-    ],
+    "lib": ["ES2022"],
+    "types": ["node"],
     "allowImportingTsExtensions": true
   },
-  "include": [
-    "src",
-    "test",
-    "vite.config.ts"
-  ]
+  "include": ["src", "test"]
 }

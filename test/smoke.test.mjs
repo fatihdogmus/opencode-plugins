@@ -25,3 +25,18 @@ test("JSX in a shipped .tsx file needs @opentui/solid, which OpenCode's compiler
     assert.deepEqual(undeclaredImports({ dependencies: {} }, sources), ["src/tui.tsx: @opentui/solid"])
     assert.deepEqual(undeclaredImports({ dependencies: {} }, { "src/tui.tsx": `export const n = 1 < 2` }), [])
 })
+
+test("a GUI part's sources may import the modules OpenCode Desktop provides, and only inside its plugin.toml folder", () => {
+    const gui = { dependencies: {}, exports: { "./gui-experimental": "./gui/plugin.toml" } }
+    const sources = {
+        "gui/init.ts": `import plugin from "@opencode/plugin"\nimport ui from "@opencode/ui"\nimport signal from "@rune/signal"`,
+        "gui/view.tsx": `export const View = () => <box>hi</box>`,
+        "src/index.ts": `import ui from "@opencode/ui"`,
+    }
+    assert.deepEqual(undeclaredImports(gui, sources), ["src/index.ts: @opencode/ui"])
+    assert.deepEqual(undeclaredImports(gui, { "gui/init.ts": `import { x } from "left-pad"` }), ["gui/init.ts: left-pad"])
+    const root = { dependencies: {}, exports: { "./gui-experimental": "./plugin.toml" } }
+    assert.deepEqual(undeclaredImports(root, { "init.ts": `import ui from "@opencode/ui"` }), [])
+    const legacy = { dependencies: {}, exports: { "./gui-experimental": "./dist/gui-experimental.cjs" } }
+    assert.deepEqual(undeclaredImports(legacy, { "dist/x.ts": `import ui from "@opencode/ui"` }), ["dist/x.ts: @opencode/ui"])
+})

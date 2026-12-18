@@ -1,0 +1,13 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "project-tab-groups"
+name = "Project tab groups"
+# The GUI's own version. The Release workflow bumps only package.json, so this one changes by hand with the GUI.
+version = "2.0.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Keeps tabs grouped by project and adds a tab switcher grouped by project"
+license = "MIT"
+homepage = "https://github.com/fatihdogmus/opencode-plugins/tree/main/packages/project-tab-groups#readme"
+
+[[stores]]
+name = "prefs"

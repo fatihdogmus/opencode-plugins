@@ -1,0 +1,19 @@
+{
+  "group": "Voice input",
+  "pill.idle": "Dictate",
+  "pill.idle.title": "Record a voice prompt and transcribe it with your OpenAI account",
+  "pill.starting": "Starting…",
+  "pill.recording": "Stop {{time}}",
+  "pill.recording.title": "Stop recording and transcribe",
+  "pill.transcribing": "Transcribing…",
+  "button.idle": "Dictate",
+  "button.recording": "Stop and transcribe",
+  "button.busy": "Transcribing…",
+  "command.toggle": "Start or stop voice dictation",
+  "command.cancel": "Cancel voice dictation",
+  "error.title": "Voice input failed",
+  "error.microphone": "The microphone could not be opened. Check that OpenCode may use it in your system's privacy settings.",
+  "error.starting": "Voice input is still starting in OpenCode. Try again in a moment.",
+  "nospeech": "No speech was heard",
+  "copied": "No prompt is open, so the transcript was copied to the clipboard"
+}
