@@ -1,0 +1,12 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "voice-input"
+name = "Voice input"
+# The GUI's own version. The Release workflow bumps only package.json, so this one changes by hand with the GUI.
+version = "2.0.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Record a voice prompt and transcribe it with the OpenAI account selected in OpenCode"
+license = "MIT"
+homepage = "https://github.com/fatihdogmus/opencode-plugins/tree/main/packages/voice-input#readme"
+# microphone: Audio.StartCaptureAsync. server-rpc: the server part's voice-input.transcribe RPC.
+capabilities = ["microphone", "server-rpc"]
