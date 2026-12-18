@@ -2,7 +2,7 @@
 id = "voice-input"
 name = "Voice input"
 # The GUI's own version. The Release workflow bumps only package.json, so this one changes by hand with the GUI.
-version = "2.0.1"
+version = "2.0.2"
 contract = "1.22"
 entry = "init.ts"
 description = "Record a voice prompt and transcribe it with the OpenAI account selected in OpenCode"
