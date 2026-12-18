@@ -95,7 +95,10 @@ export default plugin.defineWindow((ctx) => {
       .finally(() => {
         // A successful read stays cached until a `project.*` event clears it; a failed one is retried after a pause,
         // not on every lookup.
-        if (!projects.has(server)) setTimeout(() => loading.get(server) === load && loading.delete(server), RETRY_MS)
+        if (!projects.has(server))
+          task.delay(RETRY_MS / 1000, () => {
+            if (loading.get(server) === load) loading.delete(server)
+          })
       })
 
     loading.set(server, load)
@@ -167,16 +170,23 @@ export default plugin.defineWindow((ctx) => {
     })
   }
 
-  let timer: number | undefined
+  let timer: TaskHandle | undefined
 
-  // Debounced: every change restarts the wait, so tabs move only once the strip has been still for SETTLE_MS.
+  const cancelTimer = () => {
+    if (timer !== undefined) task.cancel(timer)
+    timer = undefined
+  }
+
+  // Debounced: every change restarts the wait, so tabs move only once the strip has been still for SETTLE_MS. The wait
+  // runs on task.delay, the host's frame-clock scheduler, rather than setTimeout: in voice-input, a setInterval timer
+  // redrew only every several seconds.
   function schedule() {
     if (!prefs().autoSort) return
-    clearTimeout(timer)
-    timer = setTimeout(() => {
+    cancelTimer()
+    timer = task.delay(SETTLE_MS / 1000, () => {
       timer = undefined
       if (prefs().autoSort) sort()
-    }, SETTLE_MS)
+    })
   }
 
   Tabs.Changed.Connect(() => schedule())
@@ -195,7 +205,7 @@ export default plugin.defineWindow((ctx) => {
     if (Tabs.List().some((tab) => tab.sessionId === session.id && tab.server === session.serverId)) schedule()
   })
 
-  ctx.Disposing.Connect(() => clearTimeout(timer))
+  ctx.Disposing.Connect(() => cancelTimer())
   schedule()
 
   const title = (tab: TabInfo) => {
