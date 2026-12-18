@@ -14,6 +14,11 @@ interface RpcFailure {
   data?: { message?: unknown }
 }
 
+/**
+ * The mic glyph, from icons/mic.svg. Desktop has no built-in microphone icon (an unknown name draws a folder); the
+ * drawing is the one Desktop's own dictation uses (`outline-mic`).
+ */
+const MIC = "voice-input:mic"
 /** The longest recording, in seconds; the host stops the capture there. 16 kHz mono WAV is about 19 MB at 10 minutes. */
 const MAX_SECONDS = 600
 const SAMPLE_RATE = 16_000
@@ -200,7 +205,7 @@ export default plugin.defineWindow((ctx) => {
               : I18n.T("button.busy")
           const button = ui.iconButton({
             key: "voice-input-mic",
-            icon: recording ? "stop" : busy ? "waveform" : "microphone",
+            icon: recording ? "stop" : busy ? "waveform" : MIC,
             label,
             help: label,
             variant: "ghost",
@@ -228,9 +233,9 @@ export default plugin.defineWindow((ctx) => {
 
         switch (current.kind) {
           case "idle":
-            return { label: I18n.T("pill.idle"), title: I18n.T("pill.idle.title"), icon: "microphone" }
+            return { label: I18n.T("pill.idle"), title: I18n.T("pill.idle.title"), icon: MIC }
           case "starting":
-            return { label: I18n.T("pill.starting"), icon: "microphone" }
+            return { label: I18n.T("pill.starting"), icon: MIC }
           case "recording":
             return {
               label: I18n.T("pill.recording", { time: elapsed(current.since) }),
