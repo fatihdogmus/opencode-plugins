@@ -29,26 +29,20 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src/index.ts",
-    "dist"
+    "gui"
   ],
   "scripts": {
-    "build": "vite build",
-    "dev": "vite build --watch",
-    "typecheck": "tsc --noEmit",
-    "check": "pnpm typecheck && pnpm build"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui",
+    "check": "pnpm typecheck"
   },
   "dependencies": {
-    "@opencode/plugin": "2.2.0",
-    "effect": "4.0.1"
+    "@opencode/plugin": "2.6.4"
   },
   "devDependencies": {
-    "solid-js": "^1.9.15",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.5",
-    "vite-plugin-solid": "^2.11.0"
+    "typescript": "^7.0.2"
   }
 }

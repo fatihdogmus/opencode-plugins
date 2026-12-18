@@ -16,19 +16,33 @@ const IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|^\s*import\s*)["']([^"']+)["']/gm
 
 const packageOf = (specifier) => specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1).join("/")
 
+/** Modules OpenCode Desktop provides to a GUI part's sources. They are never installed from npm. */
+const guiHostModule = (name) => name === "@opencode/plugin" || name === "@opencode/ui" || name.startsWith("@rune/")
+
+/** The folder of a GUI part's plugin.toml (`./gui-experimental` export), relative to the package root. */
+const guiFolder = (manifest) => {
+    const target = manifest.exports?.["./gui-experimental"]
+    if (typeof target !== "string" || !/(^|\/)plugin\.toml$/.test(target)) return undefined
+    return target.replace(/^\.\//, "").replace(/\/?plugin\.toml$/, "")
+}
+
 /**
  * Shipped source files run in the user's install, where only dependencies and peerDependencies exist. OpenCode compiles a
- * TUI part's JSX into imports from @opentui/solid, so a shipped .tsx file needs it declared too.
+ * TUI part's JSX into imports from @opentui/solid, so a shipped .tsx file needs it declared too. A GUI part's sources (its
+ * plugin.toml folder) run in OpenCode Desktop instead, which provides the host modules and lowers JSX itself.
  */
 export function undeclaredImports(manifest, sources) {
     const declared = new Set([...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.peerDependencies ?? {})])
+    const gui = guiFolder(manifest)
     const missing = new Set()
     for (const [file, text] of Object.entries(sources)) {
+        const inGui = gui !== undefined && (gui === "" || file.startsWith(`${gui}/`))
         const needed = [...text.matchAll(IMPORT)].map((match) => match[1])
-        if (file.endsWith("x") && /<[a-z][\w-]*[\s>/]/.test(text)) needed.push("@opentui/solid")
+        if (!inGui && file.endsWith("x") && /<[a-z][\w-]*[\s>/]/.test(text)) needed.push("@opentui/solid")
         for (const specifier of needed) {
             if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("node:")) continue
             if (builtinModules.includes(specifier)) continue
+            if (inGui && guiHostModule(packageOf(specifier))) continue
             if (!declared.has(packageOf(specifier))) missing.add(`${file}: ${packageOf(specifier)}`)
         }
     }
