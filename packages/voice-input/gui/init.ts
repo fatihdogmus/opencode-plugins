@@ -22,6 +22,8 @@ const MIC = "voice-input:mic"
 /** The longest recording, in seconds; the host stops the capture there. 16 kHz mono WAV is about 19 MB at 10 minutes. */
 const MAX_SECONDS = 600
 const SAMPLE_RATE = 16_000
+/** The timer ticks this long after each whole second, so the redraw never lands just before it and shows the old one. */
+const TICK_SLACK_MS = 20
 /** A WAV file with no samples is its 44-byte header. */
 const WAV_HEADER_BYTES = 44
 /** Seconds to wait for the transcription (Server.RpcAsync clamps it to 300). */
@@ -47,7 +49,7 @@ export default plugin.defineWindow((ctx) => {
   const changed = ctx.CreateSignal()
   let phase: Phase = { kind: "idle" }
   let attempts = 0
-  let ticker: number | undefined
+  let ticker: TaskHandle | undefined
 
   const set = (next: Phase) => {
     phase = next
@@ -55,8 +57,27 @@ export default plugin.defineWindow((ctx) => {
   }
 
   const stopTicker = () => {
-    if (ticker !== undefined) clearInterval(ticker)
+    if (ticker !== undefined) task.cancel(ticker)
     ticker = undefined
+  }
+
+  // Redraws the timer as each second of the recording passes. With a 500 ms setInterval the timer moved only every
+  // several seconds; task.delay runs on the host's frame clock, as the built-in plugins' timers do.
+  const tick = () => {
+    if (phase.kind !== "recording") return
+    const ms = 1000 - ((Date.now() - phase.since) % 1000) + TICK_SLACK_MS
+
+    ticker = task.delay(ms / 1000, () => {
+      ticker = undefined
+      if (phase.kind !== "recording") return
+      // The host ends the capture at MAX_SECONDS: transcribe what it recorded.
+      if (!phase.capture.Recording()) {
+        void stop()
+        return
+      }
+      changed.Fire()
+      tick()
+    })
   }
 
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -159,11 +180,7 @@ export default plugin.defineWindow((ctx) => {
       }
       if (!capture) throw new Error(I18n.T("error.microphone"))
       set({ kind: "recording", since: Date.now(), capture })
-      ticker = setInterval(() => {
-        // The host ends the capture at MAX_SECONDS: transcribe what it recorded.
-        if (phase.kind === "recording" && !phase.capture.Recording()) void stop()
-        else changed.Fire()
-      }, 500)
+      tick()
     } catch (error) {
       if (stillStarting(attempt)) fail(error)
     }
