@@ -3,21 +3,23 @@
 OpenCode plugin that adds voice prompts to OpenCode Desktop and the TUI, transcribed with the OpenAI account selected in
 OpenCode. The desktop app:
 
-- **Mic button** next to the send button. Click to record (it turns red with a timer), click again to transcribe. The
-  text is typed into the prompt at the cursor for you to review and send (nothing is sent automatically). Works in
-  session composers and the new-session composer.
-  - This placement uses the composer's internal DOM, not the plugin API: the button is inserted into the static toolbar
-    row before `[data-slot="composer-actions"]` and styled with the app's `icon-button-v2` styles. If an app update
-    moves that element, the plugin falls back to a **🎙 Dictate** pill above the composer (plugin API), so it keeps
-    working.
-  - Set `"placement": "pill"` in the options to use only the pill.
-- **Shortcut** `⌘⌥M` (changeable in **Settings > Shortcuts**), also `/dictate` and the command palette.
+- **Mic button** in the composer's toolbar. Click to record (it turns into a red stop button with a timer), click again
+  to transcribe. The text is typed into the prompt at the cursor for you to review and send (nothing is sent
+  automatically). Works in session composers and the new-session composer.
+  - Set `"placement": "pill"` in the options to show a **Dictate** pill above the composer instead.
+- **Shortcut** `⌘⌥M` (`Ctrl+Alt+M` on Windows and Linux; changeable in **Settings > Shortcuts**), also `/dictate` and
+  the command palette.
 - **Cancel voice dictation** discards a recording in progress.
+- Recordings stop on their own after 10 minutes and are transcribed.
+
+The desktop part needs OpenCode Desktop 2.6 or later (GUI plugin contract 1.22). Version 1.x was an Electron GUI bundle,
+which OpenCode Desktop no longer loads. OpenCode Desktop's own dictation (`⇧⌘M`) is separate: it needs the Hex app and
+transcribes on your computer, while this plugin uses your OpenAI account.
 
 ## Install
 
-Add the package to your global `~/.config/opencode/opencode.json(c)`. OpenCode Desktop loads GUI parts only from the
-global config, and the TUI loads the TUI part of every plugin its server runs:
+Add the package to your global `~/.config/opencode/opencode.json(c)`. The TUI loads the TUI part of every plugin its
+server runs:
 
 ```jsonc
 {
@@ -27,6 +29,10 @@ global config, and the TUI loads the TUI part of every plugin its server runs:
 ```
 
 Connect an OpenAI account with `/connect` if you haven't. The TUI also needs `ffmpeg` (`brew install ffmpeg`).
+
+Before the desktop part first runs, OpenCode Desktop asks you to enable it and shows the capabilities it asks for:
+`microphone` (recording) and `server-rpc` (sending the recording to the plugin's server part). It asks again after each
+update, since approval is tied to the plugin's files.
 
 ## For agents
 
@@ -38,8 +44,8 @@ Follow these steps when a user asks you to install this plugin.
    (`brew install ffmpeg` on macOS, the distribution's `ffmpeg` package on Linux, `winget install Gyan.FFmpeg` on
    Windows).
 3. **Install it globally** with OpenCode's plugin command. It installs the package and adds it to the user's global
-   config. Never add this plugin to a project config: OpenCode Desktop loads GUI parts only from the global config.
-   Don't edit OpenCode's database or run `npm install` yourself.
+   config. Don't add this plugin to a project config: it is meant for every session, not one project. Don't edit
+   OpenCode's database or run `npm install` yourself.
 
    ```sh
    opencode plugin add @fatihdogmus/opencode-voice-input
@@ -59,9 +65,10 @@ Follow these steps when a user asks you to install this plugin.
    ```
 
    The reply's `output.text` should contain the sentence, and `output.account` names the account used.
-5. **Tell the user** how to use it: the mic button next to send (or `⌘⌥M`) in OpenCode Desktop, and `ctrl+x v` (or
-   `/dictate`) in the TUI. macOS asks for microphone access the first time they record. A TUI that was already open may
-   need to be reopened before the shortcut works.
+5. **Tell the user** how to use it: the mic button in the composer's toolbar (or `⌘⌥M`) in OpenCode Desktop 2.6 or
+   later, which asks them to enable the plugin first, and `ctrl+x v` (or `/dictate`) in the TUI. macOS asks for
+   microphone access the first time they record. A TUI that was already open may need to be reopened before the
+   shortcut works.
 
 To remove it: `opencode plugin remove @fatihdogmus/opencode-voice-input`.
 
@@ -86,8 +93,9 @@ server's config.
 
 ## How transcription works
 
-The window records WebM/Opus with `MediaRecorder` and sends it to the plugin's server part (`src/index.ts`) through
-its RPC, `voice-input.transcribe`:
+The desktop window records 16 kHz mono WAV with the plugin API's `Audio.StartCaptureAsync` and sends it to the
+plugin's server part (`src/index.ts`) through its RPC, `voice-input.transcribe` (`Server.RpcAsync`). The TUI records
+with ffmpeg and calls the same RPC:
 
 1. `ctx.integration.connection.active("openai")` returns the OpenAI account selected in OpenCode (`/connect`,
    `opencode auth switch openai <label>`).
@@ -119,7 +127,7 @@ opencode api post /api/rpc/voice-input/transcribe --data '{"input":{"audio":"<ba
       "options": {
         "language": "tr", // optional language hint
         "model": "gpt-4o-mini-transcribe", // public-API model for API-key / token-sharing accounts
-        "placement": "composer", // desktop: "composer" (mic next to send, default) | "pill"
+        "placement": "composer", // desktop: "composer" (mic in the composer's toolbar, default) | "pill"
         "microphone": "default", // TUI: ffmpeg input device (avfoundation index/name, pulse source, or dshow name)
         "ffmpegPath": "/opt/homebrew/bin/ffmpeg", // TUI: optional
         "restoreClipboard": true, // TUI: put the previous clipboard text back after pasting
@@ -133,11 +141,11 @@ opencode api post /api/rpc/voice-input/transcribe --data '{"input":{"audio":"<ba
 
 - `src/index.ts`: server part, the `voice-input.transcribe` RPC.
 - `src/rpc.ts`: the RPC contract.
-- `src/gui.tsx`: window part: recorder, commands, pill, inserting the text.
-- `src/inject.tsx`: the mic button next to the send button.
+- `gui/`: desktop part, loaded by OpenCode Desktop as is (no build step). `plugin.toml` is its manifest; `init.ts` has
+  the recorder, mic button, pill and commands and inserts the text; `base64.ts` encodes the recording; `locales/` has
+  its messages.
 - `src/tui.tsx`, `src/tui-audio.ts`: TUI part: shortcut and commands, recording status, ffmpeg recorder, clipboard
   paste.
-- `src/main.ts`, `src/contract.ts`: asks macOS for microphone access from the app's main process.
 
 ## Develop
 
@@ -146,8 +154,10 @@ repository root:
 
 ```sh
 pnpm install
-pnpm --filter @fatihdogmus/opencode-voice-input check   # typecheck + build the desktop bundle
-pnpm --filter @fatihdogmus/opencode-voice-input dev     # vite build --watch; each rebuild reloads the GUI
+pnpm --filter @fatihdogmus/opencode-voice-input check   # typecheck src/, test/ and gui/, run the tests
 ```
 
-To try a local checkout, point the plugin entry at `packages/voice-input` instead of the package name.
+To try a local checkout, point the plugin entry at `packages/voice-input` instead of the package name. The desktop part
+also runs with `opencode-desktop --plugin-dir packages/voice-input/gui --plugin-hot`, which reloads it on every save; it
+still needs the server part installed for transcription. The Release workflow bumps only `package.json`, so update the
+`version` in `gui/plugin.toml` by hand when the desktop part changes.
