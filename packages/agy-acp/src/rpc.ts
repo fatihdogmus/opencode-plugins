@@ -47,13 +47,23 @@ export class RpcConnection {
         return this.#closed !== undefined
     }
 
-    request<T = unknown>(method: string, params: unknown): Promise<T> {
+    /** Sends a request; with `timeoutMs`, it fails when the peer has not answered by then. */
+    request<T = unknown>(method: string, params: unknown, timeoutMs?: number): Promise<T> {
         if (this.#closed) return Promise.reject(this.#closed)
         const id = this.#nextId++
-        return new Promise<T>((resolve, reject) => {
+        let timer: NodeJS.Timeout | undefined
+        const answer = new Promise<T>((resolve, reject) => {
             this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject })
+            if (timeoutMs !== undefined) {
+                timer = setTimeout(() => {
+                    this.#pending.delete(id)
+                    reject(new Error(`agy did not answer ${method} within ${Math.round(timeoutMs / 1000)} s`))
+                }, timeoutMs)
+                timer.unref?.()
+            }
             this.#send({ jsonrpc: "2.0", id, method, params })
         })
+        return timer ? answer.finally(() => clearTimeout(timer)) : answer
     }
 
     notify(method: string, params: unknown): void {

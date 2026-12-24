@@ -6,6 +6,7 @@ import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { liveProcessCount } from "../src/agy-process.ts"
 import { FALLBACK_MODELS, groupCatalog } from "../src/catalog.ts"
 import { createLanguageModel, HEADERS, type ModelDependencies, type PermissionAssert, type SessionContext } from "../src/language-model.ts"
+import { lateReplyMessage } from "../src/prompt.ts"
 import { SessionManager } from "../src/session-manager.ts"
 import { SteerWatch } from "../src/steer.ts"
 import { collect, fakeLaunch, keepAlive, pidAlive, readLog, received, stepsSeen, steersSeen, tempDir, textOf, waitFor } from "./helpers.ts"
@@ -101,14 +102,16 @@ test("a turn starts agy, selects the model and variant, and streams thoughts as 
     assert.equal(finish.usage.inputTokens.noCache, 100)
 
     const init = received(h.log, "initialize")[0]!
-    assert.equal(init.params.protocolVersion, 1)
+    assert.equal(init.params.protocolVersion, 2)
+    assert.equal(init.params.clientInfo.name, "opencode-agy-acp")
     assert.equal(init.params.clientCapabilities.terminal, false)
+    assert.deepEqual(init.params.clientCapabilities.fs, { readTextFile: true, writeTextFile: false })
     const created = received(h.log, "session/new")[0]!
     assert.equal(created.params.cwd, h.cwd)
     assert.equal(created.params._meta, undefined, "no agent prompt or instructions: nothing appended")
     const config = received(h.log, "session/set_config_option").map((entry) => [entry.params.configId, entry.params.value])
-    // The fake starts on gemini-4-neon, so only the effort changes.
-    assert.deepEqual(config, [["thought_level", "low"]])
+    // The fake starts on gemini-4-neon: the model is sent all the same.
+    assert.deepEqual(config, [["model", "gemini-4-neon"], ["thought_level", "low"]])
     const prompt = received(h.log, "session/prompt")[0]!
     assert.deepEqual(prompt.params.prompt, [{ type: "text", text: "hello agy" }])
     // The process runs `agy acp`, never with --dangerously-skip-permissions.
@@ -122,8 +125,8 @@ test("without a variant the model runs on high; another base model switches the 
     await collect((await createLanguageModel("gemini-4-neon", h.deps).doStream(call([user("two")], headers("ses_b", { [HEADERS.variant]: "default" })))).stream)
     const bySession = received(h.log, "session/set_config_option").map((entry) => `${entry.params.configId}=${entry.params.value}`)
     // ses_a: carbon is selected; no variant means high, which the fake session already runs on.
-    assert.deepEqual(bySession, ["model=gemini-4-carbon"])
-    // ses_b: neon is the fake's default model and high its default level: nothing to change.
+    // ses_b: neon is the fake's default model and high its default level: only the model is sent, as always.
+    assert.deepEqual(bySession, ["model=gemini-4-carbon", "model=gemini-4-neon"])
     assert.equal(received(h.log, "session/new").length, 2)
 })
 
@@ -140,8 +143,8 @@ test("the session is reused across turns and only the new user input is sent", a
     assert.equal(h.manager.get("ses_r")!.process.pid, pid)
     const prompts = received(h.log, "session/prompt").map((entry) => entry.params.prompt)
     assert.deepEqual(prompts[1], [{ type: "text", text: "second" }])
-    // The effort was already low: not set again.
-    assert.equal(received(h.log, "session/set_config_option").length, 1)
+    // The model is sent for every turn; the effort was already low and is not set again.
+    assert.deepEqual(received(h.log, "session/set_config_option").map((entry) => entry.params.configId), ["model", "thought_level", "model"])
 })
 
 test("a subagent's role prompt and instructions reach agy through systemPrompt.append, with extra roots", async (t) => {
@@ -204,7 +207,7 @@ test("paths outside the project are checked as external_directory before the edi
     assert.equal(textOf(parts as never), "permission: deny")
 })
 
-test("aborting a turn sends session/cancel, ends the stream, and keeps the session usable", async (t) => {
+test("aborting a turn sends session/cancel, ends the stream, and restarts agy; the next turn resumes the conversation", async (t) => {
     const h = harness(t)
     const model = createLanguageModel("gemini-4-neon", h.deps)
     const abort = new AbortController()
@@ -219,9 +222,143 @@ test("aborting a turn sends session/cancel, ends the stream, and keeps the sessi
     }
     assert.equal(seen.at(-1), "finish")
     assert.equal(received(h.log, "session/cancel").length, 1)
-    assert.ok(h.manager.get("ses_c"), "the process survives a cancelled turn")
+    // Without waiting for another turn, so nothing of the stopped turn runs on.
+    await waitFor(() => !h.manager.get("ses_c"), 3000, "the process of the cancelled turn to stop")
     const next = await collect((await model.doStream(call([user("SLOW"), assistant("working"), user("after")], headers("ses_c")))).stream)
     assert.equal(textOf(next as never), "echo: after")
+    const [first, second] = received(h.log, "session/prompt")
+    assert.notEqual(first!.pid, second!.pid)
+    assert.deepEqual(received(h.log, "session/resume").map((entry) => entry.params.sessionId), [first!.params.sessionId])
+    assert.equal(second!.params.prompt.length, 1, "no handoff: agy still has the conversation")
+})
+
+/** Runs one turn and returns its parts, with the error part's error if there is one. */
+async function turn(h: Harness, session: string, prompt: unknown[], deps: Partial<ModelDependencies> = {}) {
+    const { stream } = await createLanguageModel("gemini-4-neon", { ...h.deps, ...deps }).doStream(call(prompt, headers(session)))
+    const parts = (await collect(stream)) as Part[]
+    return { parts, text: textOf(parts as never), error: parts.find((part) => part.type === "error")?.error as (Error & { code?: string }) | undefined }
+}
+
+test("a turn agy ends normally although the model call failed is reported as an error", async (t) => {
+    const db = tempDir()
+    const h = harness(t, { env: { FAKE_AGY_DB: db } })
+    const quota = 'RESOURCE_EXHAUSTED (code 429): out of quota\n{"reason": "QUOTA_EXHAUSTED", "quotaResetDelay": "2h0m0s"}'
+    const failed = await turn(h, "ses_q", [user(`FAIL ${quota.replace("\n", " ")}`)], { conversations: db })
+    assert.equal(failed.error?.name, "AgyTurnError")
+    assert.equal(failed.error?.code, "QUOTA_EXHAUSTED")
+    assert.match(failed.error!.message, /quota reached; it resets at /)
+    assert.ok(!failed.parts.some((part) => part.type === "finish"), "the turn does not finish as a success")
+    // The error step of the earlier turn does not fail the next one, and the conversation goes on in the same process.
+    const next = await turn(h, "ses_q", [user("x"), assistant("⚠ failed"), user("again")], { conversations: db })
+    assert.equal(next.error, undefined)
+    assert.equal(next.text, "echo: again")
+    assert.equal(received(h.log, "initialize").length, 1)
+})
+
+test("a failure in agy's saved history starts a new agy session with a handoff", async (t) => {
+    const db = tempDir()
+    const h = harness(t, { env: { FAKE_AGY_DB: db } })
+    const failed = await turn(h, "ses_b", [user("FAIL mediaresolve: request inline media budget exceeded")], { conversations: db })
+    assert.equal(failed.error?.code, "BROKEN_HISTORY")
+    const next = await turn(h, "ses_b", [user("remember PLUM"), assistant("ok"), user("again")], { conversations: db })
+    assert.equal(next.text, "echo: again")
+    assert.equal(received(h.log, "session/resume").length, 0)
+    assert.equal(received(h.log, "session/new").length, 2)
+    assert.match(received(h.log, "session/prompt")[1]!.params.prompt[0].text, /^<conversation_handoff>[\s\S]*remember PLUM/)
+})
+
+test("without a session database a turn is judged by agy's answer alone", async (t) => {
+    const h = harness(t)
+    const result = await turn(h, "ses_nodb", [user("FAIL anything")], { conversations: tempDir() })
+    assert.equal(result.error, undefined)
+    assert.equal(result.parts.at(-1)!.finishReason.unified, "stop")
+})
+
+test("a silent turn is stopped with an error, and agy restarts", async (t) => {
+    const h = harness(t)
+    const silent = await turn(h, "ses_s", [user("SILENT")], { inactivityTimeout: 200 })
+    assert.equal(silent.error?.name, "AgyInactiveError")
+    assert.match(silent.error!.message, /sent nothing for 1 minute/)
+    assert.equal(received(h.log, "session/cancel").length, 1)
+    const next = await turn(h, "ses_s", [user("SILENT"), assistant("working"), user("after")])
+    assert.equal(next.text, "echo: after")
+    assert.equal(received(h.log, "initialize").length, 2)
+})
+
+test("a silent turn whose reply is complete in the session database ends normally", async (t) => {
+    const db = tempDir()
+    const h = harness(t, { env: { FAKE_AGY_DB: db } })
+    const result = await turn(h, "ses_sd", [user("SILENT DONE")], { inactivityTimeout: 200, conversations: db })
+    assert.equal(result.error, undefined)
+    assert.deepEqual(result.parts.at(-1)!.finishReason, { unified: "stop", raw: "end_turn" })
+})
+
+test("a running tool or an open permission question is not silence", async (t) => {
+    const h = harness(t, { assert: async () => void (await pause(600)) })
+    const tool = await turn(h, "ses_w1", [user("STEPS tool:t1 sleep:600 done:t1")], { inactivityTimeout: 200 })
+    assert.equal(tool.error, undefined)
+    const question = await turn(h, "ses_w2", [user("PERMISSION execute ls")], { inactivityTimeout: 200 })
+    assert.equal(question.text, "permission: allow")
+    assert.equal(received(h.log, "session/cancel").length, 0)
+})
+
+test("text agy sends after its turn is delivered on its own, or starts the next turn's reply", async (t) => {
+    const late: [string, string][] = []
+    const h = harness(t)
+    const deps = { onLateReply: (sessionID: string, text: string) => void late.push([sessionID, text]) }
+    assert.equal((await turn(h, "ses_l", [user("LATE the build is done")], deps)).text, "ended")
+    await waitFor(() => late.length > 0, 5000, "the late reply")
+    assert.deepEqual(late, [["ses_l", "the build is done"]])
+
+    // The user writes before the late reply was delivered.
+    await turn(h, "ses_l", [user("a"), assistant("ended"), user("LATE second one")], deps)
+    await waitFor(() => readLog(h.log).filter((entry) => entry.event === "late-sent").length === 2, 3000, "the second late reply")
+    await pause(50)
+    assert.equal((await turn(h, "ses_l", [user("a"), assistant("ended"), user("next")], deps)).text, "second one\n\necho: next")
+    await pause(2200)
+    assert.equal(late.length, 1, "it is shown once")
+
+    // OpenCode delivers the late reply together with a new message.
+    const both = await turn(h, "ses_l", [assistant("ended"), user(lateReplyMessage("third one")), user("more")], deps)
+    assert.equal(both.text, "third one\n\necho: more")
+    assert.deepEqual(received(h.log, "session/prompt").at(-1)!.params.prompt, [{ type: "text", text: "more" }])
+})
+
+test("agy's file reads are served after OpenCode's read rules allow them", async (t) => {
+    const h = harness(t, {
+        assert: async (input) => {
+            if (input.resources.includes("secret.txt")) throw new Error("denied by rule")
+        },
+    })
+    writeFileSync(join(h.cwd, "note.txt"), "PLUM")
+    writeFileSync(join(h.cwd, "secret.txt"), "hidden")
+    assert.equal((await turn(h, "ses_r1", [user(`READ ${join(h.cwd, "note.txt")}`)])).text, "content: PLUM")
+    assert.match((await turn(h, "ses_r2", [user(`READ ${join(h.cwd, "secret.txt")}`)])).text, /^error: Reading .*secret\.txt was not permitted$/)
+    assert.deepEqual(h.asserts.map(({ sessionID, action, resources }) => ({ sessionID, action, resources })), [
+        { sessionID: "ses_r1", action: "read", resources: ["note.txt"] },
+        { sessionID: "ses_r2", action: "read", resources: ["secret.txt"] },
+    ])
+})
+
+test("agy that does not answer at startup is stopped after the startup timeout", async (t) => {
+    for (const method of ["initialize", "authenticate", "session/new"]) {
+        const h = harness(t, { env: { FAKE_AGY_HANG: method } })
+        await assert.rejects(turn(h, "ses_hang", [user("x")], { startupTimeout: 400, authMethod: "oauth-personal" }), new RegExp(`did not answer ${method}`))
+        const pid = readLog(h.log).find((entry) => entry.event === "start")!.pid
+        await waitFor(() => !pidAlive(pid), 3000, "agy to exit")
+    }
+})
+
+test("the configured sign-in method is selected before the session opens, if agy offers it", async (t) => {
+    const h = harness(t)
+    await turn(h, "ses_a1", [user("x")], { authMethod: "oauth-personal" })
+    assert.deepEqual(received(h.log).slice(0, 3).map((entry) => entry.method), ["initialize", "authenticate", "session/new"])
+    assert.deepEqual(received(h.log, "authenticate")[0]!.params, { methodId: "oauth-personal" })
+    await turn(h, "ses_a2", [user("x")], { authMethod: "not-offered" })
+    await turn(h, "ses_a3", [user("x")], { authMethod: false })
+    assert.equal(received(h.log, "authenticate").length, 1)
+    const failing = harness(t, { env: { FAKE_AGY_AUTHENTICATE: "fail" } })
+    await assert.rejects(turn(failing, "ses_a4", [user("x")], { authMethod: "oauth-personal" }), /not signed in \(sign-in expired\)/)
 })
 
 test("a turn agy does not end after cancel stops its process", async (t) => {

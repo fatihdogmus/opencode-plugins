@@ -59,6 +59,24 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
   `rawOutput: { output, exit_code }` when it finishes (also for a non-zero exit code). There is no partial output in
   between, so a running command has no live output.
 
+### Startup, failures and late work (2026-12-24, agy 1.6.4, macOS)
+
+- `initialize` with `protocolVersion: 2` is answered with `protocolVersion: 1`. `authenticate` with `oauth-personal`
+  returns in about 1.3 s with a saved sign-in. Without one it was not tried; the plugin gives up after 90 s.
+- A failed turn can look successful: with the model backend unreachable (`--cloud_code_endpoint` pointed at a local
+  server answering 429) and the model not sent again, agy sent one message chunk (`⚠ failed to construct executor: plan
+  model not specified…`) and `stopReason: "end_turn"` without `usage`. In the same setup `session/set_config_option`
+  `model` fails with `Unknown model ID`, so sending the model before each turn shows that failure first. A quota that
+  runs out during a turn was not reproduced; its patterns come from T3 Code.
+- Session databases: `~/.gemini/antigravity-cli/conversations/<ACP session ID>.db` (SQLite, WAL), table `steps` (`idx`,
+  `step_type`, `status`, `step_payload`, `step_format`, …). `step_type` 14 is user input, 15 a model reply, 17 an error;
+  `status` 3 is done. The failed turn above ended on a step 17 with the error in its payload; successful turns end on a
+  step 15 without a tool call.
+- `run_command` with `exit 3` arrives as `status: "completed"`, `rawOutput: { output, exit_code: 3 }`.
+- A background command (12 s) and a `schedule` timer (15 s) kept their tool call `in_progress` and the `session/prompt`
+  open until agy had sent the reply to them. A reply with no prompt open, which T3 Code handles, was not seen.
+- With `fs.readTextFile: true` offered, agy still read files with its own `read_file`; no `fs/read_text_file` arrived.
+
 ## OpenCode
 
 - A provider whose `package` starts with `aisdk:` is served by the `aisdk` `sdk`/`language` hooks of a plugin, and its
@@ -126,3 +144,14 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
 - Shell registry (same run): while agy's `sleep 12` ran, `GET /api/shell` listed no shell and no `shell.created` or
   `shell.exited` event was published; the command existed only as a `shell` tool part (`executed: true`, state
   `running`, then `completed`, no metadata).
+- Restart after a stop (2026-12-24, agy 1.6.4, OpenCode 2.6.7, private `opencode serve`, `agy/gemini-4-neon#low`): a turn
+  that ran `sleep 47` was interrupted through `POST /api/session/<id>/interrupt`. OpenCode cancels the message stream only
+  when the next part arrives: relying on that, agy was cancelled 35 s later, when the command had finished. The
+  `session.execution.interrupted` event arrives at once: with it the turn ended 25 ms after the interrupt, no `sleep 47`
+  process was left, and the next message resumed the same ACP session in a new process and recalled a word from before.
+- Late replies (same versions, the fake agy in the real OpenCode): a synthetic message with `resume: false` stays in the
+  inbox unseen and starts a model call of its own after the next turn. Queued without it, it starts a model call at
+  once, and the plugin answers that call with agy's text.
+- agy's own subagents (same versions): agy asked OpenCode for permission for the child's command, the conversation showed
+  only the `agy_invoke_subagent` call, and the parent's reply had the child's result.
+- `node:sqlite` works in OpenCode's runtime: `turn.end` in the log file had `verified: true` for successful turns.

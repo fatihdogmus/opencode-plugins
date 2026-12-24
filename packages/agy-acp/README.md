@@ -17,12 +17,13 @@ for, using the rules of the session and agent that made the request.
 This plugin is only an ACP client of the `agy` binary you installed and signed in to yourself. It does not read, copy
 or forward agy's credentials, does not call Google endpoints or private APIs, and does not modify agy. Your use of
 Antigravity and its models is governed by Google's Antigravity terms and your plan's quotas; check them before you use
-agy through OpenCode, especially for automated or high-volume work. Every turn you send counts against your agy quota.
+agy through OpenCode, especially for automated or high-volume work. The plugin reads agy's local session databases (it
+never writes them) to tell failed turns from successful ones. Every turn you send counts against your agy quota.
 
 ## Requirements
 
-- OpenCode V2 (tested with 2.5.1).
-- The Antigravity CLI on `PATH` as `agy` (tested with 1.5.32), or set the `agyPath` option or `AGY_BIN`.
+- OpenCode V2 (tested with 2.6.7).
+- The Antigravity CLI on `PATH` as `agy` (tested with 1.6.4), or set the `agyPath` option or `AGY_BIN`.
 - agy signed in once: run `agy` in a terminal and sign in with Google, or `agy acp --login`. `agy models` must list
   models.
 
@@ -109,14 +110,18 @@ Only existing directories outside the session directory are added. Writes there 
   the description), `grep_search` as `grep`, `find_by_name` as `glob`, `read_url_content` as `webfetch` and
   `search_web` as `websearch`. Other tools, and calls whose arguments do not map cleanly, stay `agy_<tool>` with agy's
   own arguments. agy still runs every one of them; OpenCode only shows them. Results are plain text: agy's
-  `{"output": "…"}` wrapping is removed and line endings are normalized.
+  `{"output": "…"}` wrapping is removed and line endings are normalized. A command with a non-zero exit code shows as
+  failed. Tool calls of agy's own subagents are not shown; the call that launched them is.
+- **Startup.** The plugin introduces itself to agy as `opencode-agy-acp`, selects the `authMethod` sign-in, and sends the
+  chosen model before every turn, because agy can name a model as current that it has not loaded.
 - **Permissions.** agy's `session/request_permission` is checked with `ctx.permission.assert` for the calling session and
   its agent, so a subagent's own rules apply. Commands are checked as `shell` (the command), edits, deletes and moves as
   `edit` (the path, relative inside the session directory), reads as `read`, searches as `grep`, fetches as `webfetch`,
   and anything else as `agy` (the tool name). A path outside the session directory and the project's worktrees is
   checked against `external_directory` first. Allowed requests get agy's allow-once option; denied or rejected ones
   get its reject option. The plugin never answers "always", and never starts agy with
-  `--dangerously-skip-permissions`.
+  `--dangerously-skip-permissions`. If agy asks the plugin to read a file for it (`fs/read_text_file`), the same `read`
+  and `external_directory` rules decide.
 - **Messages sent during a turn.** A message sent to a session whose agy turn is running (a follow-up to a running
   subagent, or a steering message typed in the session) reaches agy during the turn instead of after it. Once the
   message has waited a moment, the plugin ends the current OpenCode message at the next point where no agy tool call is
@@ -125,8 +130,19 @@ Only existing directories outside the session directory are added. Writes there 
   message that was ended early reports no usage, and the one that continues the turn reports the usage of both. If the
   session stops or is interrupted before OpenCode continues the turn, the agy turn is cancelled at once; 60 seconds
   without a continuation is the backstop.
-- **Cancellation.** Interrupting a turn in OpenCode sends ACP `session/cancel`. If agy has not ended the turn 10 seconds
-  later, its process is stopped. Unloading the plugin stops every process: stdin is closed, then SIGTERM, then SIGKILL,
+- **Failed turns.** agy reports some failures (an exhausted quota, a network problem, a model it could not load) as an
+  ordinary message and a normal end of the turn. After each turn the plugin therefore looks at the last step in agy's
+  session database (`~/.gemini/antigravity-cli/conversations`, opened read-only) and reports such a turn as an error,
+  with the reason and, for a quota, the reset time when agy recorded it. When the error is in agy's saved conversation
+  itself, the next message starts a new agy session with the handoff. If the database cannot be read, agy's answer stands.
+- **Silent turns.** A turn in which agy sends nothing for `inactivityTimeout` (15 minutes) is stopped with an error, unless
+  a tool call, a background command or a permission question is still open. If agy's database shows a complete reply,
+  the turn ends normally instead. agy gets 90 seconds for each startup request.
+- **Late replies.** Text agy sends when no turn is running appears as a message of its own in the session, without an agy
+  turn; a subagent's parent gets it like any other result.
+- **Cancellation.** Interrupting a turn in OpenCode sends ACP `session/cancel`. Once agy has ended the turn, or after 10
+  seconds, its process is stopped, together with commands it left running; the next message resumes the conversation in
+  a new process. Unloading the plugin stops every process: stdin is closed, then SIGTERM, then SIGKILL,
   sent to agy's whole process group.
 - **No hidden agy turns.** Session titles are the first line of the first user message. OpenCode's compaction records a
   plain-text transcript checkpoint without calling agy (see [Compaction](#compaction)). Background generation requests
@@ -177,7 +193,9 @@ Pass options with the object form of the plugin entry:
 | `showTools` | `true` | Show agy's tool calls as tool parts. |
 | `nativeTools` | `true` | Show known agy tools as OpenCode's own tools (`read`, `edit`, `shell`, …); `false` keeps `agy_<tool>` with agy's arguments. |
 | `compactAt` | `400000` | Context occupancy in tokens at which agy's `/compact` runs before the next turn: a number or a string such as `"400K"` or `"0.4M"`, below 512,000. `0` turns it off. |
-| `logFile` | unset | Append session starts, compactions, permission decisions and turn ends to this file as JSON lines. |
+| `inactivityTimeout` | `900000` | Milliseconds without a sign of life from agy after which a turn is stopped; `0` turns it off. |
+| `authMethod` | `"oauth-personal"` | The agy sign-in method to select at startup, such as `"gemini-api-key"`; `false` leaves the choice to agy. |
+| `logFile` | unset | Append session starts, compactions, permission decisions, interrupts and turn ends to this file as JSON lines. |
 
 agy is started as `agy acp --disable-telemetry`.
 
@@ -200,7 +218,8 @@ Follow these steps when a user asks you to install this plugin.
 
 1. **Check agy.** `agy --version` must work, and `agy models` must list models. If agy is missing, ask the user to install
    the Antigravity CLI. If `agy models` fails or lists nothing, ask the user to run `agy` (or `agy acp --login`) in a
-   terminal and sign in; don't start the sign-in yourself, and never read or copy agy's credentials.
+   terminal and sign in; don't start the sign-in yourself, and never read or copy agy's credentials. If the user signs
+   in to agy with something other than a Google account, set the `authMethod` option (see [Options](#options)).
 2. **Point out the terms.** Tell the user that turns run on their own Antigravity account under Google's Antigravity
    terms and count against its quota (see [Terms of service](#terms-of-service)).
 3. **Install it** with OpenCode's plugin command; don't run `npm install` yourself:
@@ -240,7 +259,9 @@ the `aisdk:` provider route, the AI SDK usage mapping, and keeping titles, compa
 subagent instruction delivery follows the approach of
 [bukanpeneliti/opencode-agy-client](https://github.com/bukanpeneliti/opencode-agy-client) (MIT), and process teardown
 the pattern in [alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)'s `acp-run` (MIT).
-The code here is written for this package.
+The code here is written for this package, except `src/turn-outcome.ts`: its approach and error patterns are adapted from
+[T3 Code](https://github.com/pingdotgg/t3code)'s Antigravity adapter (MIT, Copyright (c) 2026 T3 Tools Inc.), which also
+inspired the restart after a stop, the inactivity check, the late replies and the startup sequence.
 
 ## License
 

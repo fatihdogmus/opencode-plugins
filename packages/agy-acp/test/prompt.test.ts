@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { buildHandoff, buildSystemAppend, instructionsFromSystem, readTurnInput, titleFrom } from "../src/prompt.ts"
+import { buildHandoff, buildSystemAppend, instructionsFromSystem, lateReplyMessage, readTurnInput, titleFrom } from "../src/prompt.ts"
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string) => ({
@@ -30,6 +30,21 @@ test("readTurnInput sends only the user messages after the last assistant messag
         input.history.map((message) => message.role),
         ["user", "assistant"],
     )
+})
+
+test("readTurnInput keeps agy's own late replies apart from the user's input", () => {
+    const late = lateReplyMessage("the build is done")
+    const input = readTurnInput([
+        { role: "assistant", content: "started" },
+        { role: "user", content: [{ type: "text", text: late }] },
+        { role: "user", content: [{ type: "text", text: "thanks" }] },
+    ])
+    assert.deepEqual(input.blocks, [{ type: "text", text: "thanks" }])
+    assert.deepEqual(input.lateReplies, ["the build is done"])
+    // The assistant message that shows it is in the transcript already.
+    const handoff = buildHandoff([user("build it"), user(late), assistant("the build is done")], undefined, 1000)!
+    assert.equal(handoff.split("the build is done").length, 2)
+    assert.doesNotMatch(handoff, /agy_late_reply/)
 })
 
 test("readTurnInput lifts a compaction checkpoint out of the new input", () => {

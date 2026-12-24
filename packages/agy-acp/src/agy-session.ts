@@ -2,8 +2,18 @@
 import { AgyProcess, type AgyLaunch, type StopTimings } from "./agy-process.ts"
 import { RpcError } from "./rpc.ts"
 import type { PermissionOutcome, PermissionRequest } from "./permission.ts"
+import type { ReadRequest } from "./client-files.ts"
 import type { ContentBlock } from "./prompt.ts"
 import { sumUsage, type PromptResponse, type SessionUpdate } from "./turn.ts"
+
+/** How long agy may take to answer each request that starts a session, in ms. */
+const DEFAULT_STARTUP_TIMEOUT = 90_000
+/** The inactivity check looks at the clock at least this often, in ms, so it can tell a sleeping host from a silent agy. */
+const INACTIVITY_SLICE = 60_000
+/** A check that comes this much too late means the host slept, in ms. */
+const HOST_SLEEP_TOLERANCE = 30_000
+/** Text agy sends outside a turn is complete once nothing followed for this long, in ms. */
+const LATE_REPLY_QUIET = 2_000
 
 /** How long a detached turn waits to be re-attached before it is cancelled, in ms. */
 const DEFAULT_HANDOVER_GRACE = 60_000
@@ -25,6 +35,25 @@ export interface OpenOptions {
     readonly stopTimings?: StopTimings
     /** How long a turn left running by `detach()` waits for the next `prompt()` before it is cancelled, in ms; default 60 000. */
     readonly handoverGrace?: number
+    /** How long agy may take to answer each startup request, in ms; default 90 000. */
+    readonly startupTimeout?: number
+    /** The sign-in method to select with `authenticate` if agy offers it; `false` or unset sends none. */
+    readonly authMethod?: string | false
+    /** Serves `fs/read_text_file`; without it the client does not offer file reads. */
+    readonly readTextFile?: (request: ReadRequest, signal: AbortSignal) => Promise<{ content: string }>
+    /** A turn in which agy sends nothing for this long, with no tool call or request open, is ended, in ms; `0` or unset disables. */
+    readonly inactivityTimeout?: number
+    /** Receives text agy sent while no turn was running, once it is complete. */
+    readonly onLateReply?: (text: string) => void
+}
+
+/** agy sent nothing for `inactivityTimeout` ms during a turn. */
+export class AgyInactiveError extends Error {
+    constructor(timeout: number) {
+        const minutes = Math.max(1, Math.round(timeout / 60_000))
+        super(`agy sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so the turn was stopped. Send a message to continue.`)
+        this.name = "AgyInactiveError"
+    }
 }
 
 /** One `session/prompt` request. `done` resolves, never rejects, once it was answered or failed. */
@@ -65,6 +94,8 @@ interface Run {
     handoverTimer?: NodeJS.Timeout
     /** The process-stop timers armed by cancels of this turn. */
     kills: Kill[]
+    /** Whether the turn was cancelled because agy went silent. */
+    inactive: boolean
 }
 
 /** Stops the process unless every request that was unanswered when the cancel was sent gets answered first. */
@@ -90,8 +121,9 @@ const AUTH_REQUIRED = -32000
 
 export class AgyAuthError extends Error {
     constructor(cause: unknown) {
+        const reason = cause instanceof Error && cause.message ? ` (${cause.message})` : ""
         super(
-            'agy is not signed in. Run "agy" once in a terminal and sign in with Google (or "agy acp --login"), then retry.',
+            `agy is not signed in${reason}. Run "agy" once in a terminal and sign in with Google (or "agy acp --login"), then retry.`,
             { cause },
         )
         this.name = "AgyAuthError"
@@ -116,14 +148,20 @@ export class AgySession {
     readonly #stopTimings: StopTimings | undefined
     readonly #handoverGrace: number
     readonly #log: OpenOptions["log"]
+    readonly #inactivityTimeout: number
+    readonly #onLateReply: OpenOptions["onLateReply"]
+    /** When agy last showed a sign of life during a turn. */
+    #lastActivity = 0
+    /** Tool calls agy has started and not finished in this turn, its subagents' included. */
+    readonly #openTools = new Set<string>()
+    /** agy's requests to this client that are not answered yet. */
+    #openRequests = 0
+    #interrupted = false
+    #ended: Promise<unknown> = Promise.resolve()
+    #late = ""
+    #lateTimer: NodeJS.Timeout | undefined
 
-    private constructor(
-        process: AgyProcess,
-        id: string,
-        resumed: boolean,
-        response: SessionResponse,
-        settings: { stopTimings?: StopTimings; handoverGrace?: number; log?: OpenOptions["log"] },
-    ) {
+    private constructor(process: AgyProcess, id: string, resumed: boolean, response: SessionResponse, settings: OpenOptions) {
         this.process = process
         this.id = id
         this.resumed = resumed
@@ -131,6 +169,8 @@ export class AgySession {
         this.#stopTimings = settings.stopTimings
         this.#handoverGrace = settings.handoverGrace ?? DEFAULT_HANDOVER_GRACE
         this.#log = settings.log
+        this.#inactivityTimeout = settings.inactivityTimeout ?? 0
+        this.#onLateReply = settings.onLateReply
         this.#learnConfig(response.configOptions)
     }
 
@@ -146,27 +186,43 @@ export class AgySession {
                 else pendingUpdates.push(update)
             },
             request: async (method: string, params: unknown) => {
+                const controller = session ? session.#run?.controller : undefined
                 if (method === "session/request_permission") {
-                    const controller = session ? session.#run?.controller : undefined
-                    if (!controller) return { outcome: { outcome: "cancelled" } }
+                    if (!session || !controller) return { outcome: { outcome: "cancelled" } }
                     try {
-                        return await options.permission(params as PermissionRequest, controller.signal)
+                        return await session.#answering(options.permission(params as PermissionRequest, controller.signal))
                     } catch (error) {
                         options.log?.("permission handling failed; rejecting", error)
                         return { outcome: { outcome: "cancelled" } }
                     }
                 }
-                // No fs or terminal capability was offered, so agy should not ask for anything else.
+                if (method === "fs/read_text_file" && options.readTextFile) {
+                    if (!session || !controller) throw new RpcError(-32600, "No turn is running")
+                    return await session.#answering(options.readTextFile((params ?? {}) as ReadRequest, controller.signal))
+                }
+                // No file writes or terminals were offered, so agy should not ask for anything else.
                 throw new RpcError(-32601, `Method not supported by this client: ${method}`)
             },
         }
+        const startupTimeout = options.startupTimeout ?? DEFAULT_STARTUP_TIMEOUT
         let agy: AgyProcess
         try {
-            agy = await AgyProcess.start(options.launch, handlers, options.clientVersion)
+            agy = await AgyProcess.start(options.launch, handlers, {
+                version: options.clientVersion,
+                readTextFile: options.readTextFile !== undefined,
+                startupTimeout,
+            })
         } catch (error) {
             throw wrapStartError(error)
         }
         try {
+            const authMethod = options.authMethod
+            if (authMethod && agy.initializeResult.authMethods?.some((method) => method.id === authMethod)) {
+                // With a saved sign-in this returns by itself; without one agy waits for a browser, which nobody answers here.
+                await agy.connection.request("authenticate", { methodId: authMethod }, startupTimeout).catch((error: unknown) => {
+                    throw agy.alive ? new AgyAuthError(error) : error
+                })
+            }
             const capabilities = agy.initializeResult.agentCapabilities
             const canAddDirectories = capabilities?.sessionCapabilities?.additionalDirectories !== undefined
             const canAppend = capabilities?._meta?.antigravity?.systemPrompt?.append === true
@@ -188,7 +244,11 @@ export class AgySession {
             if (options.resumeId && capabilities?.sessionCapabilities?.resume !== undefined) {
                 try {
                     // The session keeps the text appended when it was created: do not send it again (agy would add it twice).
-                    response = await agy.connection.request<SessionResponse>("session/resume", { ...base, sessionId: options.resumeId })
+                    response = await agy.connection.request<SessionResponse>(
+                        "session/resume",
+                        { ...base, sessionId: options.resumeId },
+                        startupTimeout,
+                    )
                     response = { ...response, sessionId: response?.sessionId ?? options.resumeId }
                     resumed = true
                 } catch (error) {
@@ -196,19 +256,19 @@ export class AgySession {
                 }
             }
             if (!response) {
-                response = await agy.connection.request<SessionResponse>("session/new", {
-                    ...base,
-                    ...(options.systemAppend && canAppend
-                        ? { _meta: { antigravity: { systemPrompt: { append: options.systemAppend } } } }
-                        : {}),
-                })
+                response = await agy.connection.request<SessionResponse>(
+                    "session/new",
+                    {
+                        ...base,
+                        ...(options.systemAppend && canAppend
+                            ? { _meta: { antigravity: { systemPrompt: { append: options.systemAppend } } } }
+                            : {}),
+                    },
+                    startupTimeout,
+                )
             }
             if (!response?.sessionId) throw new Error("agy did not return a session ID")
-            session = new AgySession(agy, response.sessionId, resumed, response, {
-                ...(options.stopTimings ? { stopTimings: options.stopTimings } : {}),
-                ...(options.handoverGrace !== undefined ? { handoverGrace: options.handoverGrace } : {}),
-                ...(options.log ? { log: options.log } : {}),
-            })
+            session = new AgySession(agy, response.sessionId, resumed, response, options)
             for (const update of pendingUpdates) session.#receive(update)
             return session
         } catch (error) {
@@ -235,9 +295,28 @@ export class AgySession {
         return this.#run?.carried === true
     }
 
-    /** Sets a config option (`model`, `thought_level`) unless it already has that value. */
-    async configure(configId: string, value: string): Promise<void> {
-        if (this.#config.get(configId) === value) return
+    /** Whether a turn of this process was cancelled. Such a process is replaced: agy may be stuck or still be working on it. */
+    get interrupted(): boolean {
+        return this.#interrupted
+    }
+
+    /** Resolves once agy has answered the prompts that were cancelled, or its process has stopped. */
+    async ended(): Promise<void> {
+        await this.#ended
+    }
+
+    /** Text agy sent while no turn was running and that `onLateReply` has not received; the caller takes it over. */
+    takeLateReply(): string {
+        clearTimeout(this.#lateTimer)
+        this.#lateTimer = undefined
+        const text = this.#late.trim()
+        this.#late = ""
+        return text
+    }
+
+    /** Sets a config option (`model`, `thought_level`) unless it already has that value; `resend` sets it in any case. */
+    async configure(configId: string, value: string, options: { readonly resend?: boolean } = {}): Promise<void> {
+        if (this.#config.get(configId) === value && !options.resend) return
         const offered = this.#offered(configId)
         if (offered && !offered.includes(value)) {
             throw new Error(`agy does not offer ${configId} "${value}" (offered: ${offered.join(", ")})`)
@@ -258,6 +337,7 @@ export class AgySession {
     /**
      * Runs one turn. Updates stream to `onUpdate`; aborting `signal` sends `session/cancel`, and the turn then ends
      * with agy's `cancelled` stop reason. If agy does not end the turn in `cancelGrace` ms, the process is stopped.
+     * A turn in which agy goes silent is cancelled the same way and fails with `AgyInactiveError`.
      *
      * After `detach()` the next call takes the running turn over: it first replays the updates buffered meanwhile, then
      * sends its prompt, which agy reads at its next model call (or runs as a new turn if the old one has ended), and its
@@ -287,6 +367,7 @@ export class AgySession {
         run.call = call
         const cancel = () => this.#cancelRun(run, cancelGrace)
         signal?.addEventListener("abort", cancel, { once: true })
+        const stopWatching = this.#watchActivity(run, cancel)
         try {
             // `detach()` refuses until the request below is sent, so a replay cannot be cut short.
             for (const update of run.buffer.splice(0)) onUpdate(update)
@@ -296,6 +377,7 @@ export class AgySession {
             call.own = own
             const handedOver = new Promise<true>((resolve) => (call.handOver = () => resolve(true)))
             if ((await Promise.race([own.done, handedOver])) === true) return { stopReason: "handover" }
+            if (run.inactive) throw new AgyInactiveError(this.#inactivityTimeout)
             if (own.failed) {
                 if (run.controller.signal.aborted) return { stopReason: "cancelled" }
                 throw own.error
@@ -306,6 +388,7 @@ export class AgySession {
             const result = earlier.length > 0 ? { ...response, usage: sumUsage(...earlier.map((sent) => sent.response?.usage), response.usage) } : response
             return run.controller.signal.aborted ? { ...result, stopReason: "cancelled" } : result
         } finally {
+            stopWatching()
             signal?.removeEventListener("abort", cancel)
             if (run.call === call) run.call = undefined
             if (!call.handedOver) this.#endRun(run)
@@ -356,13 +439,56 @@ export class AgySession {
     async close(): Promise<void> {
         this.cancel()
         if (this.#run?.handoverTimer) clearTimeout(this.#run.handoverTimer)
+        this.#deliverLateReply()
         await this.process.stop(this.#stopTimings)
     }
 
     #startRun(): Run {
-        const run: Run = { controller: new AbortController(), carried: false, buffer: [], sent: [], cancelGrace: 10_000, kills: [] }
+        const run: Run = { controller: new AbortController(), carried: false, buffer: [], sent: [], cancelGrace: 10_000, kills: [], inactive: false }
         this.#run = run
+        this.#openTools.clear()
         return run
+    }
+
+    /** Counts a request of agy as open until it is answered: agy waits for this client, so it is not silent. */
+    async #answering<T>(answer: Promise<T>): Promise<T> {
+        this.#openRequests += 1
+        try {
+            return await answer
+        } finally {
+            this.#openRequests -= 1
+            this.#lastActivity = Date.now()
+        }
+    }
+
+    /** Calls `cancel` once agy was silent for the inactivity timeout; returns a function that ends the watch. */
+    #watchActivity(run: Run, cancel: () => void): () => void {
+        const timeout = this.#inactivityTimeout
+        if (timeout <= 0) return () => {}
+        this.#lastActivity = Date.now()
+        let timer: NodeJS.Timeout
+        const arm = () => {
+            const armedAt = Date.now()
+            const slice = Math.min(Math.max(this.#lastActivity + timeout - armedAt, 1), INACTIVITY_SLICE)
+            timer = setTimeout(() => {
+                const now = Date.now()
+                // agy keeps a tool call open while its command or timer runs, also in the background.
+                const waiting = this.#openRequests > 0 || this.#openTools.size > 0
+                if (waiting || now - armedAt > slice + HOST_SLEEP_TOLERANCE) this.#lastActivity = now
+                if (now - this.#lastActivity < timeout) return arm()
+                if (run.controller.signal.aborted) return
+                run.inactive = true
+                cancel()
+            }, slice)
+            timer.unref?.()
+        }
+        arm()
+        return () => clearTimeout(timer)
+    }
+
+    #deliverLateReply(): void {
+        const text = this.takeLateReply()
+        if (text) this.#onLateReply?.(text)
     }
 
     #endRun(run: Run): void {
@@ -380,6 +506,8 @@ export class AgySession {
         const waiting = new Set(run.sent.filter((sent) => !sent.settled))
         if (!run.call && waiting.size === 0) return
         run.controller.abort()
+        this.#interrupted = true
+        this.#ended = Promise.all([...waiting].map((sent) => sent.done))
         if (run.handoverTimer) clearTimeout(run.handoverTimer)
         run.handoverTimer = undefined
         this.process.connection.notify("session/cancel", { sessionId: this.id })
@@ -431,9 +559,26 @@ export class AgySession {
 
     #receive(update: SessionUpdate & { configOptions?: readonly ConfigOption[] }): void {
         if (update.sessionUpdate === "config_option_update") this.#learnConfig(update.configOptions)
+        this.#lastActivity = Date.now()
+        if ((update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") && update.toolCallId) {
+            if (update.status === "completed" || update.status === "failed") this.#openTools.delete(update.toolCallId)
+            else if (update.status || update.sessionUpdate === "tool_call") this.#openTools.add(update.toolCallId)
+        }
         const run = this.#run
         if (run?.call) run.call.listener(update)
         else if (run?.carried) run.buffer.push(update)
+        else this.#receiveLate(update)
+    }
+
+    /** agy can reply after its turn has ended, such as when a background command finishes. The rest of a cancelled turn is not wanted. */
+    #receiveLate(update: SessionUpdate): void {
+        if (this.#interrupted || !this.#onLateReply || update.sessionUpdate !== "agent_message_chunk") return
+        const content = update.content as { type?: string; text?: string } | undefined
+        if (content?.type !== "text" || !content.text) return
+        this.#late += content.text
+        clearTimeout(this.#lateTimer)
+        this.#lateTimer = setTimeout(() => this.#deliverLateReply(), LATE_REPLY_QUIET)
+        this.#lateTimer.unref?.()
     }
 
     #learnConfig(options: readonly ConfigOption[] | undefined): void {

@@ -1,6 +1,22 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { acpArgs, readOptions } from "../src/options.ts"
+import { acpArgs, conversationsDirectory, readOptions } from "../src/options.ts"
+
+test("the inactivity check is 15 minutes and the sign-in method Google's by default; both can be turned off", () => {
+    const defaults = readOptions(undefined, {})
+    assert.deepEqual([defaults.inactivityTimeout, defaults.authMethod], [900_000, "oauth-personal"])
+    const off = readOptions({ inactivityTimeout: 0, authMethod: false }, {})
+    assert.deepEqual([off.inactivityTimeout, off.authMethod], [0, false])
+    assert.throws(() => readOptions({ authMethod: "" }, {}), /authMethod/)
+    assert.throws(() => readOptions({ inactivityTimeout: -1 }, {}), /inactivityTimeout/)
+})
+
+test("the session databases are looked up where agy's own flags put them", () => {
+    const directory = (...args: string[]) => conversationsDirectory({ args }, "/home/u")
+    assert.equal(directory(), "/home/u/.gemini/antigravity-cli/conversations")
+    assert.equal(directory("--gemini-dir", "/data/g", "--app-data-dir=mine"), "/data/g/mine/conversations")
+    assert.equal(directory("--gemini_dir=.other"), "/home/u/.other/antigravity-cli/conversations")
+})
 
 test("defaults: agy from PATH, worktrees on, 10 minute idle timeout", () => {
     const options = readOptions(undefined, {})

@@ -26,6 +26,23 @@ export interface PromptMessage {
 const CHECKPOINT_OPEN = "<conversation-checkpoint>"
 const CHECKPOINT_CLOSE = "</conversation-checkpoint>"
 
+/**
+ * Marks a message this plugin adds to the OpenCode session for text agy sent after its turn had ended. The message only
+ * carries the text to the next model call, which shows it as agy's reply (see `language-model.ts`).
+ */
+const LATE_REPLY_OPEN = "<agy_late_reply>\n"
+const LATE_REPLY_CLOSE = "\n</agy_late_reply>"
+
+export function lateReplyMessage(text: string): string {
+    return `${LATE_REPLY_OPEN}${text}${LATE_REPLY_CLOSE}`
+}
+
+function readLateReply(text: string): string | undefined {
+    const trimmed = text.trim()
+    if (!trimmed.startsWith(LATE_REPLY_OPEN) || !trimmed.endsWith(LATE_REPLY_CLOSE)) return undefined
+    return trimmed.slice(LATE_REPLY_OPEN.length, -LATE_REPLY_CLOSE.length)
+}
+
 export interface TurnInput {
     /** The new user input: the user messages after the last assistant message. */
     readonly blocks: ContentBlock[]
@@ -33,6 +50,8 @@ export interface TurnInput {
     readonly history: readonly PromptMessage[]
     /** A compaction checkpoint that arrived with the new input (only useful to a fresh session). */
     readonly checkpoint?: string
+    /** Text of agy's late replies that arrived with the new input: to be shown, not sent to agy as user input. */
+    readonly lateReplies: readonly string[]
 }
 
 function parts(message: PromptMessage): readonly PromptPart[] {
@@ -68,6 +87,7 @@ export function readTurnInput(prompt: readonly PromptMessage[]): TurnInput {
     while (start > 0 && prompt[start - 1]!.role !== "assistant") start--
     const blocks: ContentBlock[] = []
     const checkpoints: string[] = []
+    const lateReplies: string[] = []
     for (const message of prompt.slice(start)) {
         if (message.role !== "user") continue
         for (const part of parts(message)) {
@@ -78,6 +98,11 @@ export function readTurnInput(prompt: readonly PromptMessage[]): TurnInput {
                     checkpoints.push(trimmed.slice(CHECKPOINT_OPEN.length).replace(CHECKPOINT_CLOSE, "").trim())
                     continue
                 }
+                const late = readLateReply(text)
+                if (late !== undefined) {
+                    lateReplies.push(late)
+                    continue
+                }
                 if (text.length > 0) blocks.push({ type: "text", text })
             } else if (part.type === "file") {
                 blocks.push(fileBlock(part))
@@ -85,13 +110,16 @@ export function readTurnInput(prompt: readonly PromptMessage[]): TurnInput {
         }
     }
     const history = prompt.slice(0, start).filter((message) => message.role !== "system")
-    return { blocks, history, ...(checkpoints.length > 0 ? { checkpoint: checkpoints.join("\n\n") } : {}) }
+    return { blocks, history, lateReplies, ...(checkpoints.length > 0 ? { checkpoint: checkpoints.join("\n\n") } : {}) }
 }
 
-/** The visible text of a message: text parts only (no reasoning, tool calls or tool results). */
+/**
+ * The visible text of a message: text parts only (no reasoning, tool calls or tool results), without the messages that
+ * carry a late reply, since the assistant message after them repeats it.
+ */
 export function messageText(message: PromptMessage): string {
     return parts(message)
-        .filter((part) => part.type === "text" && typeof part.text === "string")
+        .filter((part) => part.type === "text" && typeof part.text === "string" && readLateReply(part.text) === undefined)
         .map((part) => part.text!.trim())
         .filter((text) => text.length > 0)
         .join("\n")

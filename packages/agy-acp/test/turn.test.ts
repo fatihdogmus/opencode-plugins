@@ -97,6 +97,38 @@ test("agy's { output } wrapping of rawOutput becomes plain text with \\n line en
     assert.equal((done[0] as { toolName: string }).toolName, "shell")
 })
 
+test("a command with a non-zero exit code is an error although agy reports it as completed", () => {
+    const run = (name: string, rawOutput: unknown) => {
+        const translator = new TurnTranslator()
+        translator.update({ sessionUpdate: "tool_call", toolCallId: "c", name, status: "in_progress" })
+        return (translator.update({ sessionUpdate: "tool_call_update", toolCallId: "c", status: "completed", rawOutput })[0] as { isError: boolean }).isError
+    }
+    assert.equal(run("run_command", { output: "oops", exit_code: 3 }), true)
+    assert.equal(run("run_command", { output: "ok", exit_code: 0 }), false)
+    assert.equal(run("run_command", { output: "sent to the background" }), false)
+    assert.equal(run("read_file", { output: "body", exit_code: 3 }), false, "only commands have an exit code")
+})
+
+test("tool calls of agy's own subagents stay out of the conversation", () => {
+    const session = "f96afbab-4500-42f7-b875-939ba5cfc2ab"
+    const child = "0dad7358-cfc1-434b-9745-8dde060366c3"
+    const translator = new TurnTranslator({ sessionId: session })
+    assert.deepEqual(translator.update({ sessionUpdate: "tool_call", toolCallId: `${child}:call_1`, name: "run_command", status: "in_progress" }), [])
+    assert.equal(translator.quiet, true)
+    assert.equal(translator.finish({ stopReason: "end_turn" }).length, 1, "nothing is reported as unfinished")
+    for (const id of [`${session}:call_2`, "call:3", "call_4"]) {
+        assert.equal(translator.update({ sessionUpdate: "tool_call", toolCallId: id, name: "run_command", status: "in_progress" }).length, 1, id)
+    }
+})
+
+test("agy's notices show as a reasoning block of their own", () => {
+    const translator = new TurnTranslator()
+    translator.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "a" } })
+    const parts = translator.update({ sessionUpdate: "notice", severity: "warning", title: "Model busy", description: "retrying" })
+    assert.deepEqual(parts.map((part) => part.type), ["text-end", "reasoning-start", "reasoning-delta", "reasoning-end"])
+    assert.equal((parts[2] as { delta: string }).delta, "agy warning: Model busy: retrying")
+})
+
 test("nativeTools: false keeps agy's own tool names and arguments", () => {
     const translator = new TurnTranslator({ nativeTools: false })
     const [call] = translator.update({ sessionUpdate: "tool_call", toolCallId: "t", name: "read_file", title: "File a.txt", rawInput: { Path: "/a.txt" } })

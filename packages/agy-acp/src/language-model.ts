@@ -1,13 +1,15 @@
 // The AI SDK language model OpenCode streams an `agy/<model>` turn through: each `doStream` runs one agy turn in the
 // ACP session that belongs to the OpenCode session named in the request headers.
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { AgySession } from "./agy-session.ts"
+import { AgyInactiveError, AgySession } from "./agy-session.ts"
 import { resolveEffort, type CatalogModel, PROVIDER_ID } from "./catalog.ts"
+import { readClientFile } from "./client-files.ts"
 import { permissionChecks, selectOption, type PathContext, type PermissionOutcome, type PermissionRequest } from "./permission.ts"
-import { buildHandoff, readTurnInput, type ContentBlock, type PromptMessage } from "./prompt.ts"
+import { buildHandoff, lateReplyMessage, readTurnInput, type ContentBlock, type PromptMessage } from "./prompt.ts"
 import type { SessionManager } from "./session-manager.ts"
 import type { SteerWatch } from "./steer.ts"
 import { sumUsage, TurnTranslator, type PromptResponse } from "./turn.ts"
+import { AgyTurnError, watchOutcome } from "./turn-outcome.ts"
 import type { AgyLaunch, StopTimings } from "./agy-process.ts"
 
 /** Headers the plugin's `model.request` hook sets; OpenCode's own `x-opencode-session-id` backs up the session. */
@@ -32,6 +34,12 @@ export interface PermissionAssert {
     (input: { sessionID: string; agent?: string; action: string; resources: string[]; metadata: Record<string, unknown> }): Promise<void>
 }
 
+export interface RunningTurn {
+    /** When the turn began, in ms. */
+    readonly since: number
+    readonly interrupt: () => void
+}
+
 export interface ModelDependencies {
     readonly manager: SessionManager
     readonly launch: AgyLaunch
@@ -49,6 +57,18 @@ export interface ModelDependencies {
     readonly steers?: SteerWatch
     /** Context occupancy (tokens) at which `/compact` runs before the turn; `0` or unset disables. */
     readonly compactAt?: number
+    /** How long agy may take to answer each request that starts a session, in ms. */
+    readonly startupTimeout?: number
+    /** The sign-in method selected when agy starts; `false` or unset leaves the choice to agy. */
+    readonly authMethod?: string | false
+    /** How long agy may be silent during a turn before the turn is stopped, in ms; `0` or unset disables. */
+    readonly inactivityTimeout?: number
+    /** agy's directory of session databases, which tell whether a turn really succeeded; unset skips that check. */
+    readonly conversations?: string
+    /** Receives text agy sent for a session while no turn of it was running. */
+    readonly onLateReply?: (sessionID: string, text: string) => void
+    /** The turns that are starting or running, by OpenCode session, so an interrupt can reach them (see `plugin.ts`). */
+    readonly running?: Map<string, RunningTurn>
     /** The catalog entry for a base model ID, if agy lists it. */
     readonly model: (id: string) => CatalogModel | undefined
     readonly resolveContext: (sessionID: string, agent: string | undefined) => Promise<SessionContext>
@@ -223,6 +243,23 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
         }
         const agent = header(headers, HEADERS.agent)
         const input = readTurnInput(options.prompt as unknown as readonly PromptMessage[])
+        if (input.blocks.length === 0 && input.lateReplies.length > 0) {
+            // agy already said this, after its turn had ended: show it as the reply, without an agy turn.
+            const translator = new TurnTranslator()
+            const text = input.lateReplies.join("\n\n")
+            const parts: LanguageModelV3StreamPart[] = [
+                { type: "stream-start", warnings: [] },
+                ...translator.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
+                ...translator.finish({ stopReason: "end_turn" }),
+            ]
+            const stream = new ReadableStream<LanguageModelV3StreamPart>({
+                start(controller) {
+                    for (const part of parts) controller.enqueue(part)
+                    controller.close()
+                },
+            })
+            return { stream }
+        }
         if (input.blocks.length === 0) {
             throw new Error("agy-acp runs a turn only for new user input, and this request has none")
         }
@@ -230,9 +267,20 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
         const effort = catalogModel ? resolveEffort(catalogModel, header(headers, HEADERS.variant)) : header(headers, HEADERS.variant)
 
         const turn = new AbortController()
-        const forwardAbort = () => turn.abort(options.abortSignal?.reason)
+        const abort = (source: string) => {
+            if (turn.signal.aborted) return
+            deps.trace?.("turn.abort", { sessionID, source })
+            turn.abort(options.abortSignal?.reason)
+        }
+        const forwardAbort = () => abort("signal")
         if (options.abortSignal?.aborted) forwardAbort()
         else options.abortSignal?.addEventListener("abort", forwardAbort, { once: true })
+        const running: RunningTurn = { since: Date.now(), interrupt: () => abort("interrupt") }
+        deps.running?.set(sessionID, running)
+        const finished = () => {
+            options.abortSignal?.removeEventListener("abort", forwardAbort)
+            if (deps.running?.get(sessionID) === running) deps.running.delete(sessionID)
+        }
 
         let context: SessionContext | undefined
         const acquired = deps.manager.acquire(sessionID, async (resumeId) => {
@@ -254,6 +302,17 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                         ...(deps.log ? { log: deps.log } : {}),
                         ...(deps.trace ? { trace: deps.trace } : {}),
                     }),
+                readTextFile: (request, signal) =>
+                    readClientFile(request, resolved.paths, ({ action, resources, metadata }) =>
+                        abortable(
+                            deps.assert({ sessionID, ...(agent ? { agent } : {}), action, resources: [...resources], metadata }),
+                            signal,
+                        ),
+                    ),
+                ...(deps.onLateReply ? { onLateReply: (text: string) => deps.onLateReply!(sessionID, text) } : {}),
+                ...(deps.startupTimeout !== undefined ? { startupTimeout: deps.startupTimeout } : {}),
+                ...(deps.authMethod !== undefined ? { authMethod: deps.authMethod } : {}),
+                ...(deps.inactivityTimeout !== undefined ? { inactivityTimeout: deps.inactivityTimeout } : {}),
                 ...(deps.log ? { log: deps.log } : {}),
                 ...(deps.stopTimings ? { stopTimings: deps.stopTimings } : {}),
                 ...(deps.handoverGrace !== undefined ? { handoverGrace: deps.handoverGrace } : {}),
@@ -272,7 +331,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             return session
         })
         const lease = await acquired.catch((error: unknown) => {
-            options.abortSignal?.removeEventListener("abort", forwardAbort)
+            finished()
             throw error
         })
         const { session, fresh } = lease
@@ -281,23 +340,29 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
         let handOver = () => {}
         const steer = deps.steers?.watch(sessionID, () => handOver())
         try {
-            await session.configure("model", catalogModel?.id ?? modelId)
+            // agy can report a model as current that it has not loaded, and then fails the turn: always send the choice.
+            // Not into a turn that is still running, which already uses it.
+            await session.configure("model", catalogModel?.id ?? modelId, { resend: !session.carrying })
             if (effort) await session.configure("thought_level", effort)
             if (fresh) {
+                // A new agy session does not know what the old one said last.
+                blocks = [...input.lateReplies.map((text) => ({ type: "text" as const, text: lateReplyMessage(text) })), ...blocks]
                 const handoff = buildHandoff(input.history, input.checkpoint, deps.handoffLimit)
                 if (handoff) blocks = [{ type: "text", text: handoff }, ...blocks]
             }
         } catch (error) {
             steer?.stop()
-            options.abortSignal?.removeEventListener("abort", forwardAbort)
+            finished()
             lease.release()
             throw error
         }
 
-        const translator = new TurnTranslator({ showTools: deps.showTools, nativeTools: deps.nativeTools ?? true })
+        const translator = new TurnTranslator({ showTools: deps.showTools, nativeTools: deps.nativeTools ?? true, sessionId: session.id })
         let consumerGone = false
         // Set once the user's own prompt was sent: never during `/compact`, which is not the user's turn.
         let promptSent = false
+        // Whether agy's session database shows a complete reply.
+        let verified = false
         const stream = new ReadableStream<LanguageModelV3StreamPart>({
             start(controller) {
                 const emit = (parts: LanguageModelV3StreamPart[]) => {
@@ -314,10 +379,22 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                     if (steer?.due && promptSent && translator.quiet && !turn.signal.aborted) session.detach()
                 }
                 const run = async (): Promise<PromptResponse> => {
+                    // Text agy sent since its last turn comes first: delivered together with this message, or not yet.
+                    const late = [...input.lateReplies, session.takeLateReply()].filter((text) => text.length > 0).join("\n\n")
+                    if (late) emit(translator.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${late}\n\n` } }))
                     // A turn carried over from the last message still has updates buffered, and `/compact` would end it.
                     const compactUsage = session.carrying
                         ? undefined
                         : await compactIfNeeded({ session, lease, compactAt: deps.compactAt, signal: turn.signal, emit, sessionID, deps })
+                    const outcome = deps.conversations ? await watchOutcome(deps.conversations, session.id, deps.log) : undefined
+                    /** agy ends a turn that failed upstream like any other; its session database has the error. */
+                    const verify = async (stopReason: string | undefined) => {
+                        const result = await outcome?.check(stopReason)
+                        verified = result === "completed"
+                        if (result === undefined || result === "completed") return result
+                        if (result.broken) await lease.retire({ fresh: true })
+                        throw new AgyTurnError(result)
+                    }
                     // Aborted during the compaction: the user's prompt is never sent.
                     if (turn.signal.aborted) {
                         // A turn carried over from the last message must not run on: nothing will take it over now.
@@ -335,7 +412,12 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                     )
                     promptSent = true
                     handOver()
-                    const response = await sending
+                    const response = await sending.catch(async (error: unknown): Promise<PromptResponse> => {
+                        // agy can finish its reply and never answer the prompt.
+                        if (error instanceof AgyInactiveError && (await verify("end_turn")) === "completed") return { stopReason: "end_turn" }
+                        throw error
+                    })
+                    if (response.stopReason === "end_turn" || response.stopReason === "refusal") await verify(response.stopReason)
                     // Only a normal turn's usage_update tells how full the conversation is.
                     if (translator.contextUsed !== undefined) lease.setContextUsed(translator.contextUsed)
                     // The turn's usage includes the `/compact` call that ran before it.
@@ -351,27 +433,32 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                                 effort,
                                 fresh,
                                 stopReason: response.stopReason,
+                                verified,
                                 contextUsed: translator.contextUsed,
                             })
                             emit(translator.finish(response))
                             end()
                         },
                         (error: unknown) => {
-                            deps.trace?.("turn.error", { sessionID, error: error instanceof Error ? error.message : String(error) })
+                            deps.trace?.("turn.error", {
+                                sessionID,
+                                error: error instanceof Error ? error.message : String(error),
+                                ...(error instanceof AgyTurnError ? { code: error.code } : {}),
+                            })
                             emit([{ type: "error", error }])
                             end()
                         },
                     )
                     .finally(() => {
                         steer?.stop()
-                        options.abortSignal?.removeEventListener("abort", forwardAbort)
+                        finished()
                         lease.release()
                     })
             },
             cancel() {
                 consumerGone = true
                 steer?.stop()
-                turn.abort()
+                abort("stream")
             },
         })
         return { stream, request: { body: { sessionId: session.id, model: catalogModel?.id ?? modelId, effort } } }

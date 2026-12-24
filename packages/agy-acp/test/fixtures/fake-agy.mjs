@@ -10,6 +10,7 @@
 //                                 used:<n>      a usage_update with that context occupancy
 //                                 tool:<id>     a run_command tool_call (in_progress) with that toolCallId
 //                                 done:<id>     its tool_call_update: completed, rawOutput { output, exit_code: 0 }
+//                                 exit3:<id>    the same with exit_code 3
 //                                 wait:<name>   waits until the file $FAKE_AGY_GATES/<name> exists (a cancel ends the turn)
 //                                 sleep:<ms>    waits that long
 //                               and logs {event: "step", step} after each step and {event: "turn-end"} when the turn ends
@@ -20,16 +21,24 @@
 // recorded as steering text, and the turn goes on under the new request ID. FAKE_AGY_STEER=silent never answers the
 // running request. With no turn running the prompt simply starts one. FAKE_AGY_CANCEL_DELAY=<ms> delays the `cancelled`
 // answer of a cancelled STEPS turn (the turn stops being steerable at once).
+//   FAIL <error>                like agy when the model call fails: a warning chunk, `end_turn`, and an error step with that
+//                               text in the session database (in FAKE_AGY_DB; without it no database is written)
+//   SILENT                      streams one chunk, then sends nothing until session/cancel; `SILENT DONE` first records a
+//                               finished reply in the session database
+//   LATE <text>                 ends the turn with `ended`, then streams the text 100 ms later with no prompt open
+//   READ <path>                 asks fs/read_text_file for the file and reports the content or the error
 // Anything else is echoed back as `echo: <text>` after a thought chunk; `USED=<n>` in it sets the turn's
 // usage_update.used (default 120), and `NOUSAGE` in it sends no usage_update at all.
 // Env: FAKE_AGY_RESUME=fail rejects session/resume; FAKE_AGY_IGNORE_EOF=1 keeps running after stdin closes;
 // FAKE_AGY_IGNORE_TERM=1 ignores SIGTERM; FAKE_AGY_CHILD=1 starts a grandchild process and logs its pid;
+// FAKE_AGY_HANG=<method> never answers that request; FAKE_AGY_AUTHENTICATE=fail fails authenticate;
 // FAKE_AGY_AUTH=fail fails session/new with agy's auth error; FAKE_AGY_COMPACT=error|refuse|slow makes /compact fail
 // with an RPC error, end with `refusal`, or wait for session/cancel.
 import { spawn } from "node:child_process"
 import { appendFileSync, existsSync } from "node:fs"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
+import { DatabaseSync } from "node:sqlite"
 
 const LOG = process.env.FAKE_AGY_LOG
 const record = (entry) => {
@@ -55,6 +64,15 @@ const ask = (method, params) =>
         waiting.set(id, resolve)
         send({ id, method, params })
     })
+
+/** Appends a step to the session database, in the columns the plugin reads. */
+function recordStep(sessionId, type, payload) {
+    if (!process.env.FAKE_AGY_DB) return
+    const database = new DatabaseSync(join(process.env.FAKE_AGY_DB, `${sessionId}.db`))
+    database.exec("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB, step_format INTEGER)")
+    database.prepare("INSERT INTO steps (step_type, status, step_payload, step_format) VALUES (?, 3, ?, 0)").run(type, payload)
+    database.close()
+}
 
 const MODELS = [
     ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
@@ -113,8 +131,9 @@ async function steps(id, sessionId, script) {
                 status: "in_progress",
                 rawInput: { CommandLine: "sleep 1" },
             })
-        } else if (kind === "done") {
-            update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: value, status: "completed", rawOutput: { output: "ok", exit_code: 0 } })
+        } else if (kind === "done" || kind === "exit3") {
+            const rawOutput = { output: "ok", exit_code: kind === "done" ? 0 : 3 }
+            update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: value, status: "completed", rawOutput })
         } else if (kind === "wait" || kind === "sleep") {
             const gate = kind === "wait" ? join(process.env.FAKE_AGY_GATES ?? ".", value) : undefined
             const until = kind === "sleep" ? Date.now() + Number(value) : undefined
@@ -251,7 +270,31 @@ async function prompt(id, params) {
         send({ id, result: { stopReason: "end_turn" } })
         return
     }
-    if (last === "SLOW" || last === "HANG") {
+    const say = (value) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } })
+    if (last.startsWith("FAIL ")) {
+        recordStep(sessionId, 14, Buffer.from("user"))
+        recordStep(sessionId, 17, Buffer.from(last.slice("FAIL ".length)))
+        say("⚠ failed")
+        send({ id, result: { stopReason: "end_turn" } })
+        return
+    }
+    if (last.startsWith("LATE ")) {
+        say("ended")
+        send({ id, result: { stopReason: "end_turn" } })
+        await sleep(100)
+        for (const word of last.slice("LATE ".length).split(/(?= )/)) say(word)
+        record({ event: "late-sent" })
+        return
+    }
+    if (last.startsWith("READ ")) {
+        const answer = await ask("fs/read_text_file", { sessionId, path: last.slice("READ ".length) })
+        say(answer.content === undefined ? `error: ${answer.error?.message}` : `content: ${answer.content}`)
+        send({ id, result: { stopReason: "end_turn" } })
+        return
+    }
+    // A finished model reply: PLANNER_RESPONSE (field 20) with a text (field 1) and no tool call.
+    if (last === "SILENT DONE") recordStep(sessionId, 15, Buffer.from([0xa2, 0x01, 4, 0x0a, 2, 0x6f, 0x6b]))
+    if (last === "SLOW" || last === "HANG" || last.startsWith("SILENT")) {
         update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } })
         if (last === "HANG") return
         await new Promise((resolve) => (cancelled.has(sessionId) ? resolve() : cancelWaiters.set(sessionId, resolve)))
@@ -284,12 +327,17 @@ lines.on("line", (line) => {
     const message = JSON.parse(line)
     record({ event: "receive", message })
     if (message.method === undefined) {
-        waiting.get(message.id)?.(message.result ?? {})
+        waiting.get(message.id)?.(message.result ?? { error: message.error })
         waiting.delete(message.id)
         return
     }
     const { id, method, params } = message
+    if (method === process.env.FAKE_AGY_HANG) return
     switch (method) {
+        case "authenticate":
+            if (process.env.FAKE_AGY_AUTHENTICATE === "fail") send({ id, error: { code: -32603, message: "sign-in expired" } })
+            else send({ id, result: {} })
+            return
         case "initialize":
             send({
                 id,

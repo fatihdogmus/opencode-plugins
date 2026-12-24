@@ -2,8 +2,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { RpcConnection, type RpcHandlers } from "./rpc.ts"
 
-/** ACP protocol version this client speaks. */
-export const PROTOCOL_VERSION = 1
+/** The ACP protocol version this client asks for. agy (1.6.4) answers 1; what this client uses is the same in both. */
+export const PROTOCOL_VERSION = 2
 
 export interface AgyLaunch {
     /** The `agy` executable (path or name on PATH). */
@@ -20,6 +20,14 @@ export interface StopTimings {
     readonly graceful: number
     /** How long to wait after SIGTERM before SIGKILL, in ms. */
     readonly terminate: number
+}
+
+/** What the client offers agy, and how long agy may take to answer `initialize`. */
+export interface ClientSettings {
+    readonly version: string
+    /** Whether the client serves `fs/read_text_file`. */
+    readonly readTextFile: boolean
+    readonly startupTimeout: number
 }
 
 const DEFAULT_STOP: StopTimings = { graceful: 1500, terminate: 2000 }
@@ -91,7 +99,7 @@ export class AgyProcess {
     }
 
     /** Spawns `agy acp` and completes the ACP `initialize` handshake. */
-    static async start(launch: AgyLaunch, handlers: RpcHandlers, clientVersion: string): Promise<AgyProcess> {
+    static async start(launch: AgyLaunch, handlers: RpcHandlers, client: ClientSettings): Promise<AgyProcess> {
         const group = process.platform !== "win32"
         const child = spawn(launch.command, [...launch.args], {
             cwd: launch.cwd,
@@ -115,11 +123,21 @@ export class AgyProcess {
         await spawned
         const agy = new AgyProcess(child, handlers, group)
         try {
-            agy.initializeResult = await agy.connection.request<InitializeResult>("initialize", {
-                protocolVersion: PROTOCOL_VERSION,
-                clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-                clientInfo: { name: "opencode-agy-acp", title: "OpenCode (agy-acp plugin)", version: clientVersion },
-            })
+            agy.initializeResult = await agy.connection.request<InitializeResult>(
+                "initialize",
+                {
+                    protocolVersion: PROTOCOL_VERSION,
+                    clientCapabilities: {
+                        // Offering writes would swap agy edits for whole-file writes.
+                        fs: { readTextFile: client.readTextFile, writeTextFile: false },
+                        terminal: false,
+                        // agy sends notices and compaction updates only to clients that offer these.
+                        session: { notices: {}, compaction: {} },
+                    },
+                    clientInfo: { name: "opencode-agy-acp", title: "OpenCode (agy-acp plugin)", version: client.version },
+                },
+                client.startupTimeout,
+            )
         } catch (error) {
             await agy.stop()
             throw error

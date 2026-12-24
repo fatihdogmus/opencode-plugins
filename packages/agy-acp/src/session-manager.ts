@@ -24,6 +24,8 @@ export interface Lease {
     readonly contextUsed: () => number | undefined
     /** Records the occupancy a normal turn reported, or `undefined` once it is unknown (after a compaction). */
     readonly setContextUsed: (tokens: number | undefined) => void
+    /** Stops the process; the next turn resumes the conversation in a new one, or starts over with `fresh`. */
+    readonly retire: (options?: { readonly fresh?: boolean }) => Promise<void>
     /** Ends the turn: the next queued turn may run, and the idle timer starts. */
     readonly release: () => void
 }
@@ -49,6 +51,7 @@ export class SessionManager {
         const previous = entry.queue
         entry.queue = previous.then(() => turn)
         await previous
+        await this.#recycle(entry)
         if (entry.idle) {
             clearTimeout(entry.idle)
             entry.idle = undefined
@@ -57,6 +60,10 @@ export class SessionManager {
         const release = () => {
             if (released) return
             released = true
+            if (entry.session?.interrupted) {
+                void this.#recycle(entry).finally(unlock)
+                return
+            }
             this.#scheduleIdle(sessionID, entry)
             unlock()
         }
@@ -66,8 +73,17 @@ export class SessionManager {
                 entry.contextUsed = tokens
             },
         }
+        const retire = async (options: { readonly fresh?: boolean } = {}) => {
+            const session = entry.session
+            entry.session = undefined
+            if (options.fresh) {
+                entry.acpId = undefined
+                entry.contextUsed = undefined
+            }
+            await session?.close().catch(() => undefined)
+        }
         try {
-            if (entry.session?.alive) return { session: entry.session, fresh: false, release, ...occupancy }
+            if (entry.session?.alive) return { session: entry.session, fresh: false, retire, release, ...occupancy }
             if (entry.session) {
                 // Died since the last turn (crash or idle stop): make sure it is gone.
                 await entry.session.close().catch(() => undefined)
@@ -82,7 +98,7 @@ export class SessionManager {
             entry.acpId = session.id
             // A new conversation (not a resumed one) starts with an unknown occupancy.
             if (!session.resumed) entry.contextUsed = undefined
-            return { session, fresh: !session.resumed, release, ...occupancy }
+            return { session, fresh: !session.resumed, retire, release, ...occupancy }
         } catch (error) {
             release()
             throw error
@@ -93,6 +109,12 @@ export class SessionManager {
     get(sessionID: string): AgySession | undefined {
         const session = this.#entries.get(sessionID)?.session
         return session?.alive ? session : undefined
+    }
+
+    /** Stops the process of a session whose turn was cancelled outside a lease; the next turn resumes in a new one. */
+    recycle(sessionID: string): void {
+        const entry = this.#entries.get(sessionID)
+        if (entry?.session?.interrupted) entry.queue = entry.queue.then(() => this.#recycle(entry))
     }
 
     /** Forgets an OpenCode session and stops its process. */
@@ -115,6 +137,18 @@ export class SessionManager {
                 await entry.session?.close().catch(() => undefined)
             }),
         )
+    }
+
+    /**
+     * Stops a process whose turn was cancelled, once agy has ended that turn: agy can be left stuck, or go on with work of
+     * the cancelled turn. `acpId` stays, so the next turn resumes the conversation.
+     */
+    async #recycle(entry: Entry): Promise<void> {
+        const session = entry.session
+        if (!session?.interrupted) return
+        await session.ended()
+        if (entry.session === session) entry.session = undefined
+        await session.close().catch(() => undefined)
     }
 
     #entry(sessionID: string): Entry {

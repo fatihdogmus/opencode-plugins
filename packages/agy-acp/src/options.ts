@@ -1,4 +1,6 @@
 // The plugin's options (the `options` object of its `plugins` entry).
+import { homedir } from "node:os"
+import { join, resolve } from "node:path"
 import { CONTEXT_WINDOW } from "./catalog.ts"
 
 export interface AgyOptions {
@@ -27,6 +29,10 @@ export interface AgyOptions {
      * declared context window, where agy compacts on its own.
      */
     readonly compactAt: number
+    /** A turn with no sign of life from agy for this many milliseconds, and no tool or permission open, is ended; `0` disables. */
+    readonly inactivityTimeout: number
+    /** The ACP sign-in method selected when agy starts; `false` leaves the choice to agy. */
+    readonly authMethod: string | false
 }
 
 const DEFAULTS = {
@@ -34,6 +40,8 @@ const DEFAULTS = {
     handoffLimit: 24_000,
     appendLimit: 60_000,
     compactAt: 400_000,
+    inactivityTimeout: 15 * 60_000,
+    authMethod: "oauth-personal",
 }
 
 const UNITS: Readonly<Record<string, number>> = { "": 1, k: 1_000, m: 1_000_000 }
@@ -102,6 +110,10 @@ export function readOptions(raw: Readonly<Record<string, unknown>> | undefined, 
     if (options.logFile !== undefined && (typeof options.logFile !== "string" || options.logFile.length === 0)) {
         throw new Error('agy-acp: option "logFile" must be a non-empty string')
     }
+    const authMethod = options.authMethod
+    if (authMethod !== undefined && authMethod !== false && (typeof authMethod !== "string" || authMethod.length === 0)) {
+        throw new Error("agy-acp: option \"authMethod\" must be a non-empty string or false")
+    }
     return {
         agyPath: (agyPath as string | undefined) ?? (env.AGY_BIN && env.AGY_BIN.length > 0 ? env.AGY_BIN : "agy"),
         args,
@@ -114,7 +126,25 @@ export function readOptions(raw: Readonly<Record<string, unknown>> | undefined, 
         nativeTools: (options.nativeTools as boolean | undefined) ?? true,
         ...(typeof options.logFile === "string" ? { logFile: options.logFile } : {}),
         compactAt: parseCompactAt(options.compactAt),
+        inactivityTimeout: positive(options.inactivityTimeout, "inactivityTimeout", DEFAULTS.inactivityTimeout),
+        authMethod: authMethod ?? DEFAULTS.authMethod,
     }
+}
+
+/** The value of an `agy acp` flag in the extra args (`--flag value` or `--flag=value`, with `-` or `_`); the last one wins. */
+function flag(args: readonly string[], name: string): string | undefined {
+    let value: string | undefined
+    for (const [index, arg] of args.entries()) {
+        const [key, ...rest] = arg.split("=")
+        if (key!.replaceAll("_", "-") !== name) continue
+        value = rest.length > 0 ? rest.join("=") : args[index + 1]
+    }
+    return value
+}
+
+/** Where agy keeps its session databases: `~/.gemini/antigravity-cli/conversations`, unless the extra args move it. */
+export function conversationsDirectory(options: Pick<AgyOptions, "args">, home = homedir()): string {
+    return join(resolve(home, flag(options.args, "--gemini-dir") ?? ".gemini"), flag(options.args, "--app-data-dir") ?? "antigravity-cli", "conversations")
 }
 
 /** The `agy acp` arguments: telemetry off, then the user's extra flags. Never `--dangerously-skip-permissions`. */

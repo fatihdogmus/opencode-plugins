@@ -18,9 +18,9 @@ import {
     type CatalogModel,
 } from "./catalog.ts"
 import { workspaceRoots, type PermissionRule } from "./directories.ts"
-import { createLanguageModel, HEADERS, type ModelDependencies, type SessionContext } from "./language-model.ts"
-import { acpArgs, readOptions } from "./options.ts"
-import { buildSystemAppend, buildTranscript, instructionsFromSystem, titleFrom, type PromptMessage, type SystemPart } from "./prompt.ts"
+import { createLanguageModel, HEADERS, type ModelDependencies, type RunningTurn, type SessionContext } from "./language-model.ts"
+import { acpArgs, conversationsDirectory, readOptions } from "./options.ts"
+import { buildSystemAppend, buildTranscript, instructionsFromSystem, lateReplyMessage, titleFrom, type PromptMessage, type SystemPart } from "./prompt.ts"
 import { SessionManager } from "./session-manager.ts"
 import { INBOX_EVENTS, SteerWatch } from "./steer.ts"
 
@@ -144,18 +144,26 @@ export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {})
 
     // A message sent to a session while its agy turn runs reaches agy through a handover; see `language-model.ts`.
     const steers = new SteerWatch(overrides.steer?.confirmDelay === undefined ? {} : { confirmDelay: overrides.steer.confirmDelay })
+    const running = new Map<string, RunningTurn>()
     const subscription = new AbortController()
     let disposed = false
 
     // An execution spans every model call of a run. When one ends while an agy turn is still carried over, no model call
     // will take the turn over any more (the user interrupted, the run failed, or the waiting message was withdrawn).
     function executionEnded(event: unknown): void {
-        const { type, data } = (event ?? {}) as { type?: unknown; data?: { sessionID?: unknown; reason?: unknown } }
+        const { type, data, created } = (event ?? {}) as { type?: unknown; data?: { sessionID?: unknown; reason?: unknown }; created?: unknown }
         if (typeof type !== "string" || !(EXECUTION_END_EVENTS as readonly string[]).includes(type)) return
         if (typeof data?.sessionID !== "string") return
+        if (type === "session.execution.interrupted") {
+            // OpenCode cancels the message stream only once agy sends something more, which can take as long as agy's
+            // running command. An event from before the turn began belongs to an earlier execution.
+            const turn = running.get(data.sessionID)
+            if (turn && typeof created === "number" && created >= turn.since) turn.interrupt()
+        }
         try {
             const session = manager.get(data.sessionID)
             if (!session?.carrying || !session.cancelCarried()) return
+            manager.recycle(data.sessionID)
             const why = type.slice("session.execution.".length) + (typeof data.reason === "string" ? ` (${data.reason})` : "")
             log(`the session ${why} before OpenCode continued its agy turn; the turn was cancelled`)
         } catch (error) {
@@ -177,9 +185,20 @@ export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {})
         if (!disposed) log("the session inbox stream ended; messages sent during a turn will wait for its end")
     })()
 
+    // Text agy sends while no turn runs has no OpenCode message to stream into. A synthetic message carries it into the
+    // session and starts a model call, which shows the text as agy's reply without calling agy (see `language-model.ts`).
+    // `queue`: a turn that has started meanwhile is not handed over for it.
+    function onLateReply(sessionID: string, text: string): void {
+        trace?.("late.reply", { sessionID, length: text.length })
+        void (async () => {
+            await ctx.session.synthetic({ sessionID, text: lateReplyMessage(text), description: "agy replied after its turn had ended", delivery: "queue" })
+        })().catch((error: unknown) => log(`could not add agy's late reply to session ${sessionID}: ${text}`, error))
+    }
+
     const deps: ModelDependencies = {
         ...(trace ? { trace } : {}),
         steers,
+        running,
         ...(overrides.steer?.handoverGrace === undefined ? {} : { handoverGrace: overrides.steer.handoverGrace }),
         manager,
         launch: { command: options.agyPath, args: acpArgs(options), cwd: ctx.location.directory },
@@ -188,6 +207,10 @@ export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {})
         showTools: options.showTools,
         nativeTools: options.nativeTools,
         compactAt: options.compactAt,
+        inactivityTimeout: options.inactivityTimeout,
+        authMethod: options.authMethod,
+        conversations: conversationsDirectory(options),
+        onLateReply,
         ...(overrides.stopTimings ? { stopTimings: overrides.stopTimings } : {}),
         model: (id) => catalog.get(id),
         resolveContext,

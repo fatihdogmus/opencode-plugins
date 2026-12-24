@@ -18,6 +18,8 @@ interface FakeContext {
     readonly providers: { info: any; models: any[] }[]
     readonly storage: Map<string, unknown>
     readonly asserts: any[]
+    /** The messages the plugin added to sessions. */
+    readonly synthetic: any[]
     /** The options of every `event.subscribe` call. */
     readonly subscriptions: { types?: string[]; signal?: AbortSignal }[]
     /** Sends an event to the open subscriptions. */
@@ -48,6 +50,7 @@ function fakeContext(input: {
         providers: [],
         storage,
         asserts: [],
+        synthetic: [],
         subscriptions: [],
         push: (event) => {
             queue.push(event)
@@ -100,6 +103,7 @@ function fakeContext(input: {
                 ...input.session,
             }),
             context: async () => input.messages ?? [],
+            synthetic: async (message: any) => void state.synthetic.push(message),
         },
         event: {
             subscribe: (options: { types?: string[]; signal?: AbortSignal }) => {
@@ -308,7 +312,7 @@ test("a subagent session runs on agy with its role prompt, instructions, extra r
     assert.doesNotMatch(append, /Use execute for tools/)
     assert.deepEqual(
         received(log, "session/set_config_option").map((entry) => `${entry.params.configId}=${entry.params.value}`),
-        ["thought_level=low"],
+        ["model=gemini-4-neon", "thought_level=low"],
     )
     // The child's own agent and session decide: the edit in the worktree is checked as edit (no external_directory).
     assert.deepEqual(
@@ -431,6 +435,34 @@ for (const type of ["interrupted", "succeeded", "failed"] as const) {
         assert.equal(received(log, "session/cancel").length, 1)
     })
 }
+
+test("an interrupt cancels the running agy turn although OpenCode has not cancelled the stream", async (t) => {
+    const { state, log, start } = await execution(t)
+    const parts = start("ses_int", "STEPS text:a tool:t1 wait:never")
+    await waitFor(() => stepsSeen(log).includes("tool:t1"), 3000, "the running command")
+    // An event of an earlier execution that arrives late does not stop this turn.
+    state.push({ type: "session.execution.interrupted", created: Date.now() - 60_000, data: { sessionID: "ses_int", reason: "user" } })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(received(log, "session/cancel").length, 0)
+    state.push({ type: "session.execution.interrupted", created: Date.now(), data: { sessionID: "ses_int", reason: "user" } })
+    await parts
+    assert.equal(received(log, "session/cancel").length, 1)
+    assert.equal(textOf(await start("ses_int", "after")), "echo: after")
+    assert.equal(received(log, "session/resume").length, 1, "agy was restarted")
+})
+
+test("a late reply of agy is queued in its session, and the model call that takes it shows it without an agy turn", async (t) => {
+    const { state, log, start } = await execution(t)
+    await start("ses_late", "LATE all tests pass")
+    await waitFor(() => state.synthetic.length === 1, 5000, "the message")
+    const { text, ...rest } = state.synthetic[0]
+    assert.deepEqual(rest, { sessionID: "ses_late", description: "agy replied after its turn had ended", delivery: "queue" })
+    const parts = await start("ses_late", text)
+    assert.deepEqual(parts.map((part) => part.type), ["stream-start", "text-start", "text-delta", "text-end", "finish"])
+    assert.equal(textOf(parts), "all tests pass")
+    assert.equal(parts.at(-1).finishReason.unified, "stop")
+    assert.equal(received(log, "session/prompt").length, 1, "agy got only the first prompt")
+})
 
 test("an execution end sends no cancel for a session that is not carrying a turn, or unknown", async (t) => {
     const { state, log, start, gate } = await execution(t)

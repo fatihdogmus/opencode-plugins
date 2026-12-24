@@ -21,6 +21,9 @@ export interface SessionUpdate {
     readonly rawOutput?: unknown
     readonly used?: number
     readonly size?: number
+    /** A `notice` (its `title` is above). */
+    readonly severity?: string
+    readonly description?: string | null
 }
 
 export interface PromptResponse {
@@ -40,6 +43,7 @@ const FINISH: Readonly<Record<string, LanguageModelV3FinishReason["unified"]>> =
 
 interface ToolState {
     readonly name: string
+    readonly command: boolean
     settled: boolean
 }
 
@@ -90,6 +94,27 @@ export function toUsage(usage: Record<string, unknown> | undefined): LanguageMod
     }
 }
 
+const CONVERSATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
+/**
+ * Whether a tool call belongs to one of agy's own subagents: agy forwards those to the parent session with the ID
+ * `<child conversation>:<tool call>`.
+ */
+export function isChildToolCall(toolCallId: string | undefined, sessionId: string | undefined): boolean {
+    const separator = toolCallId?.indexOf(":") ?? -1
+    if (separator <= 0 || toolCallId!.slice(separator + 1).trim().length === 0) return false
+    const conversation = toolCallId!.slice(0, separator)
+    return CONVERSATION_ID.test(conversation) && conversation.toLowerCase() !== sessionId?.toLowerCase()
+}
+
+/** The non-zero exit code of a command result; agy reports such a command as `completed`. */
+function failedExit(rawOutput: unknown): boolean {
+    if (typeof rawOutput !== "object" || rawOutput === null) return false
+    const { exit_code, exitCode } = rawOutput as { exit_code?: unknown; exitCode?: unknown }
+    const code = exit_code ?? exitCode
+    return typeof code === "number" && code !== 0
+}
+
 function describeToolContent(content: unknown): string {
     if (!Array.isArray(content)) return ""
     return content
@@ -109,8 +134,10 @@ export class TurnTranslator {
     #contextUsed: number | undefined
     readonly #showTools: boolean
     readonly #nativeTools: boolean
+    readonly #sessionId: string | undefined
 
-    constructor(options: { showTools?: boolean; nativeTools?: boolean } = {}) {
+    constructor(options: { showTools?: boolean; nativeTools?: boolean; sessionId?: string } = {}) {
+        this.#sessionId = options.sessionId
         this.#showTools = options.showTools ?? true
         this.#nativeTools = options.nativeTools ?? true
     }
@@ -133,7 +160,9 @@ export class TurnTranslator {
                 return this.#chunk("reasoning", update.content as ContentChunk | undefined)
             case "tool_call":
             case "tool_call_update":
-                return this.#showTools ? this.#tool(update) : []
+                return this.#showTools && !isChildToolCall(update.toolCallId, this.#sessionId) ? this.#tool(update) : []
+            case "notice":
+                return this.#notice(update)
             case "usage_update":
                 if (typeof update.used === "number") this.#contextUsed = update.used
                 return []
@@ -178,6 +207,20 @@ export class TurnTranslator {
         return parts
     }
 
+    /** A message from agy itself (not the model), as a reasoning block of its own. */
+    #notice(update: SessionUpdate): StreamPart[] {
+        const text = [update.title, update.description].filter((value) => value?.trim()).join(": ")
+        if (!text) return []
+        this.#blocks += 1
+        const id = `notice-${this.#blocks}`
+        return [
+            ...this.#close(),
+            { type: "reasoning-start", id },
+            { type: "reasoning-delta", id, delta: `agy ${update.severity ?? "notice"}: ${text}` },
+            { type: "reasoning-end", id },
+        ]
+    }
+
     #close(): StreamPart[] {
         if (!this.#open) return []
         const { kind, id } = this.#open
@@ -196,7 +239,7 @@ export class TurnTranslator {
         let tool = this.#tools.get(id)
         if (!tool) {
             const call = displayCall(update.name ?? update.kind ?? "tool", update.title, update.rawInput, this.#nativeTools)
-            tool = { name: call.name, settled: false }
+            tool = { name: call.name, command: update.name === "run_command" || update.kind === "execute", settled: false }
             this.#tools.set(id, tool)
             parts.push(...this.#close(), {
                 type: "tool-call",
@@ -215,7 +258,7 @@ export class TurnTranslator {
                 toolCallId: id,
                 toolName: tool.name,
                 result: output,
-                isError: update.status === "failed",
+                isError: update.status === "failed" || (tool.command && failedExit(update.rawOutput)),
                 dynamic: true,
             } as StreamPart)
         }
