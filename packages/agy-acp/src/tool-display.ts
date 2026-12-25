@@ -178,3 +178,11 @@ export function outputText(rawOutput: unknown): string {
     }
     return text.replace(/\r\n/g, "\n")
 }
+
+/** agy's header on the output of a command that succeeded, with the duration it adds to long commands. */
+const SUCCESS_HEADER = /^(?:Duration: [^\n]*\n)?Command exited with code 0\.\n\n(?:Command output:\n)?/
+
+/** A successful command's output without agy's header, as OpenCode's own `shell` shows it. Other text is unchanged. */
+export function commandOutput(text: string): string {
+    return text.replace(SUCCESS_HEADER, "")
+}

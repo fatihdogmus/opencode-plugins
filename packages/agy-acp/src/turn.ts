@@ -1,6 +1,6 @@
 // Translates agy's `session/update` notifications for one turn into AI SDK stream parts.
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
-import { displayCall, outputText } from "./tool-display.ts"
+import { commandOutput, displayCall, outputText } from "./tool-display.ts"
 
 export type StreamPart = LanguageModelV3StreamPart
 
@@ -253,12 +253,15 @@ export class TurnTranslator {
         if (!tool.settled && (update.status === "completed" || update.status === "failed")) {
             tool.settled = true
             const output = describeToolContent(update.content) || outputText(update.rawOutput)
+            const isError = update.status === "failed" || (tool.command && failedExit(update.rawOutput))
             parts.push({
                 type: "tool-result",
                 toolCallId: id,
                 toolName: tool.name,
-                result: output,
-                isError: update.status === "failed" || (tool.command && failedExit(update.rawOutput)),
+                // OpenCode (since anomalyco/opencode#70408) JSON-encodes a successful result, even a string, unless it is
+                // already one of its typed results. A failure stays a plain string: typed as text, OpenCode would record it as a success.
+                result: isError ? output : { type: "text", value: tool.name === "shell" ? commandOutput(output) : output },
+                isError,
                 dynamic: true,
             } as StreamPart)
         }

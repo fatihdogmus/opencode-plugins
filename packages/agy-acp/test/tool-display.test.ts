@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { displayCall, outputText } from "../src/tool-display.ts"
+import { commandOutput, displayCall, outputText } from "../src/tool-display.ts"
 
 // Argument shapes as agy 1.5.29 sends them (rawInput of `tool_call`).
 
@@ -68,4 +68,14 @@ test("outputText unwraps agy's { output } and normalizes line endings", () => {
     assert.equal(outputText('{"other":1}'), '{"other":1}')
     assert.equal(outputText({ other: 1 }), '{\n  "other": 1\n}')
     assert.equal(outputText(undefined), "")
+})
+
+test("commandOutput removes agy's header from successful commands only", () => {
+    assert.equal(commandOutput("Command exited with code 0.\n\nCommand output:\nsrc\n"), "src\n")
+    assert.equal(commandOutput("Duration: 44s\nCommand exited with code 0.\n\nCommand output:\nsrc\n"), "src\n")
+    assert.equal(commandOutput("Command exited with code 0.\n\nNo output from the command."), "No output from the command.")
+    // Only the header at the start goes, not the same words in the output.
+    const nested = "Command exited with code 0.\n\nCommand output:\n"
+    assert.equal(commandOutput(nested + nested), nested)
+    for (const text of ["Command exited with code 1.\n\nCommand output:\nx", "sent to the background", ""]) assert.equal(commandOutput(text), text)
 })

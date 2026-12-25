@@ -111,6 +111,10 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
   provider output failure, a stream without a `finish` part is a failure, and a provider-executed `tool-call` without a
   `tool-result` at the end of the stream fails as "Provider did not return a tool result". OpenCode passes no abort
   signal to `doStream`: an interrupt reaches the plugin as the stream's `cancel()`.
+- Tool result text (2026-12-25, OpenCode 2.6.6, bundled code, source and stored sessions): a successful AI SDK
+  `tool-result` is labelled `json`, and since anomalyco/opencode#70408 such a result is stored as `JSON.stringify(result)`,
+  so a plain string shows with quotes and `\n` escapes. A result that already has the shape `{ type: "text", value }` is
+  used as is, also when `isError` is set, so a failure must stay a plain string to be stored as an error.
 - Inbox events (2026-12-16, OpenCode 2.5.1): `ctx.event.subscribe({ types, signal })` carries every location's events,
   including `session.inbox.enqueued` (`data: { sessionID, inboxID, item: { type: "user" | "synthetic" | "compaction" |
   "move", payload, delivery: "steer" | "queue" } }`) at admission, `session.inbox.delivered` (`data: { sessionID,

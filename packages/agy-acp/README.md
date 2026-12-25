@@ -110,8 +110,9 @@ Only existing directories outside the session directory are added. Writes there 
   the description), `grep_search` as `grep`, `find_by_name` as `glob`, `read_url_content` as `webfetch` and
   `search_web` as `websearch`. Other tools, and calls whose arguments do not map cleanly, stay `agy_<tool>` with agy's
   own arguments. agy still runs every one of them; OpenCode only shows them. Results are plain text: agy's
-  `{"output": "…"}` wrapping is removed and line endings are normalized. A command with a non-zero exit code shows as
-  failed. Tool calls of agy's own subagents are not shown; the call that launched them is.
+  `{"output": "…"}` wrapping is removed and line endings are normalized. In a `shell` card, agy's header (`Command
+  exited with code 0.` and the duration of long commands) is removed too. A command with a non-zero exit code shows as
+  failed and keeps the header. Tool calls of agy's own subagents are not shown; the call that launched them is.
 - **Startup.** The plugin introduces itself to agy as `opencode-agy-acp`, selects the `authMethod` sign-in, and sends the
   chosen model before every turn, because agy can name a model as current that it has not loaded.
 - **Permissions.** agy's `session/request_permission` is checked with `ctx.permission.assert` for the calling session and

@@ -46,7 +46,10 @@ test("agy tool calls show as provider-executed calls with results; unfinished on
         status: "completed",
         content: [{ type: "content", content: { type: "text", text: "file body" } }],
     })
-    assert.deepEqual(done, [{ type: "tool-result", toolCallId: "t1", toolName: "read", result: "file body", isError: false, dynamic: true }])
+    // A typed text result: OpenCode JSON-encodes a bare string.
+    assert.deepEqual(done, [
+        { type: "tool-result", toolCallId: "t1", toolName: "read", result: { type: "text", value: "file body" }, isError: false, dynamic: true },
+    ])
     translator.update({ sessionUpdate: "tool_call", toolCallId: "t2", name: "run_command", status: "pending" })
     const end = translator.finish({ stopReason: "cancelled" })
     assert.equal(end[0]!.type, "tool-result")
@@ -93,8 +96,28 @@ test("agy's { output } wrapping of rawOutput becomes plain text with \\n line en
         status: "completed",
         rawOutput: { output: "Command exited with code 0.\n\nCommand output:\nsrc\r\nREADME.md\r\n" },
     })
-    assert.equal((done[0] as { result: unknown }).result, "Command exited with code 0.\n\nCommand output:\nsrc\nREADME.md\n")
+    assert.deepEqual((done[0] as { result: unknown }).result, { type: "text", value: "src\nREADME.md\n" })
     assert.equal((done[0] as { toolName: string }).toolName, "shell")
+})
+
+test("a failed tool call keeps a plain string result with agy's header, so OpenCode records an error", () => {
+    const settle = (status: string, rawOutput: unknown) => {
+        const translator = new TurnTranslator()
+        translator.update({ sessionUpdate: "tool_call", toolCallId: "c", name: "run_command", status: "in_progress", rawInput: { CommandLine: "x" } })
+        const { result, isError } = translator.update({ sessionUpdate: "tool_call_update", toolCallId: "c", status, rawOutput })[0] as { result: unknown; isError: boolean }
+        return { result, isError }
+    }
+    const output = "Command exited with code 3.\n\nCommand output:\noops\n"
+    assert.deepEqual(settle("completed", { output, exit_code: 3 }), { result: output, isError: true })
+    assert.deepEqual(settle("failed", { error: "denied" }), { result: "denied", isError: true })
+})
+
+test("nativeTools: false keeps agy's header on command output", () => {
+    const translator = new TurnTranslator({ nativeTools: false })
+    translator.update({ sessionUpdate: "tool_call", toolCallId: "c", name: "run_command", status: "in_progress", rawInput: { CommandLine: "ls" } })
+    const output = "Command exited with code 0.\n\nCommand output:\nsrc\n"
+    const [done] = translator.update({ sessionUpdate: "tool_call_update", toolCallId: "c", status: "completed", rawOutput: { output, exit_code: 0 } })
+    assert.deepEqual((done as { result: unknown }).result, { type: "text", value: output })
 })
 
 test("a command with a non-zero exit code is an error although agy reports it as completed", () => {
