@@ -159,3 +159,17 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
 - agy's own subagents (same versions): agy asked OpenCode for permission for the child's command, the conversation showed
   only the `agy_invoke_subagent` call, and the parent's reply had the child's result.
 - `node:sqlite` works in OpenCode's runtime: `turn.end` in the log file had `verified: true` for successful turns.
+
+### Neon as main session, orchestrator and worker (2026-12-29, agy 1.6.5, OpenCode 2.6.7, `agy/gemini-4-neon#low`)
+
+- OpenCode counts a message as visible output only with a tool part or a text that is not blank. After a message with
+  reasoning alone it adds the synthetic prompt "Your previous response had no visible output…" and does not deliver a
+  waiting steer message: with plugin 1.1.2, a message sent 2 s into a turn was delivered only after the whole turn.
+- With plugin 1.1.2, a message sent 1 s after the first prompt of a session, while agy was starting, waited 26 s for the
+  turn's end. With the watch covering earlier messages it was delivered after the first command, at 13.6 s.
+- agy passes its environment on to `run_command`. `initialize` advertises `mcpCapabilities: { http: true }` (not tried).
+- `POST /api/session` with `parentID` makes a child like the `subagent` tool's: its result reaches the parent as a
+  `<background-result>` message. A main session, an orchestrator and a worker, all on Neon, ran a whole delegation this
+  way, with a question to the main session and a follow-up to the worker.
+- `run_command` waits about 10 s for a command and then leaves it in the background; its tool call stays `in_progress`.
+- `write_file` with `Append: true` adds to the file; `Overwrite: true` replaces it.

@@ -287,7 +287,12 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             context ??= await deps.resolveContext(sessionID, agent)
             const resolved = context
             const session = await AgySession.open({
-                launch: { ...deps.launch, cwd: resolved.cwd },
+                launch: {
+                    ...deps.launch,
+                    cwd: resolved.cwd,
+                    // agy's commands inherit its environment: like OpenCode's own shell, they know which session they run in.
+                    env: { ...(deps.launch.env ?? process.env), OPENCODE_SESSION_ID: sessionID },
+                },
                 clientVersion: deps.clientVersion,
                 cwd: resolved.cwd,
                 additionalDirectories: resolved.additionalDirectories,
@@ -374,9 +379,10 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                 }
                 emit([{ type: "stream-start", warnings: [] }])
                 // Ends this message while agy goes on with the turn, so OpenCode can deliver the waiting message now. Only
-                // where no agy tool call is in flight: a tool part left open would be reported as not finished.
+                // where the message can end cleanly: a tool part left open would be reported as not finished. Waiting for
+                // that loses nothing, since agy reads the message at its next model call, not during the current one.
                 handOver = () => {
-                    if (steer?.due && promptSent && translator.quiet && !turn.signal.aborted) session.detach()
+                    if (steer?.due && promptSent && translator.canHandOver && !turn.signal.aborted) session.detach()
                 }
                 const run = async (): Promise<PromptResponse> => {
                     // Text agy sent since its last turn comes first: delivered together with this message, or not yet.

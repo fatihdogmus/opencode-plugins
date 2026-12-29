@@ -181,6 +181,8 @@ export async function setup(ctx: Plugin.Context, overrides: SetupOverrides = {})
         } catch (error) {
             if (!disposed) log("could not follow the session inbox; messages sent during a turn will wait for its end", error)
             return
+        } finally {
+            steers.clear()
         }
         if (!disposed) log("the session inbox stream ended; messages sent during a turn will wait for its end")
     })()

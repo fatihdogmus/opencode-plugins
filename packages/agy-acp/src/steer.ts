@@ -22,11 +22,10 @@ interface Item {
 
 interface Watched {
     readonly onDue: () => void
-    readonly items: Map<string, Item>
 }
 
 export interface Watch {
-    /** True while a steer message that has been pending for the confirmation delay is still pending. */
+    /** True while a steer message that has been pending for the confirmation delay is still pending; false once stopped. */
     readonly due: boolean
     stop(): void
 }
@@ -38,66 +37,79 @@ function record(value: unknown): Record<string, unknown> | undefined {
 export class SteerWatch {
     readonly #delay: number
     readonly #watched = new Map<string, Watched>()
+    /**
+     * The undelivered messages of every session, watched or not: one sent while agy starts, or left over from the last
+     * message, is pending before the turn's watch begins.
+     */
+    readonly #pending = new Map<string, Map<string, Item>>()
 
     constructor(options: { readonly confirmDelay?: number } = {}) {
         this.#delay = options.confirmDelay ?? DEFAULT_CONFIRM_DELAY
     }
 
     /**
-     * Starts watching a session; `onDue` runs once for each message that becomes due. Only events seen from now on count.
-     * A session has one watch: watching it again stops the earlier one.
+     * Starts watching a session; `onDue` runs once for each message that becomes due from now on. A message that is due
+     * already only shows in `due`. A session has one watch: watching it again stops the earlier one.
      */
     watch(sessionID: string, onDue: () => void): Watch {
-        this.#drop(sessionID)
-        const watched: Watched = { onDue, items: new Map() }
+        const watched: Watched = { onDue }
         this.#watched.set(sessionID, watched)
+        const active = () => this.#watched.get(sessionID) === watched
+        const anyDue = () => [...(this.#pending.get(sessionID)?.values() ?? [])].some((item) => item.due)
         return {
             get due() {
-                return [...watched.items.values()].some((item) => item.due)
+                return active() && anyDue()
             },
             stop: () => {
-                if (this.#watched.get(sessionID) === watched) this.#drop(sessionID)
+                if (active()) this.#watched.delete(sessionID)
             },
         }
     }
 
-    /** Takes one raw event; anything that is not an inbox event of a watched session is ignored. */
+    /** Forgets every pending message; for when the events end, since deliveries would go unnoticed from then on. */
+    clear(): void {
+        for (const items of this.#pending.values()) for (const item of items.values()) clearTimeout(item.timer)
+        this.#pending.clear()
+    }
+
+    /** Takes one raw event; anything that is not an inbox event is ignored. */
     observe(event: unknown): void {
         const type = record(event)?.type
         const data = record(record(event)?.data)
         const sessionID = data?.sessionID
         const inboxID = data?.inboxID
         if (typeof type !== "string" || typeof sessionID !== "string" || typeof inboxID !== "string") return
-        const watched = this.#watched.get(sessionID)
-        if (!watched) return
+        const items = this.#pending.get(sessionID)
         switch (type) {
             case "session.inbox.enqueued": {
                 const item = record(data?.item)
-                if (!item || watched.items.has(inboxID)) return
+                if (!item || items?.has(inboxID)) return
                 // Compactions and moves are not messages the model is waiting for.
                 if (item.type !== "user" && item.type !== "synthetic") return
                 const entry: Item = { steer: false, due: false, timer: undefined }
-                watched.items.set(inboxID, entry)
-                this.#setSteer(watched, entry, item.delivery === "steer")
+                if (items) items.set(inboxID, entry)
+                else this.#pending.set(sessionID, new Map([[inboxID, entry]]))
+                this.#setSteer(sessionID, entry, item.delivery === "steer")
                 return
             }
             case "session.inbox.delivery.changed": {
-                const entry = watched.items.get(inboxID)
-                if (entry) this.#setSteer(watched, entry, data?.delivery === "steer")
+                const entry = items?.get(inboxID)
+                if (entry) this.#setSteer(sessionID, entry, data?.delivery === "steer")
                 return
             }
             case "session.inbox.delivered":
             case "session.inbox.cancelled": {
-                const entry = watched.items.get(inboxID)
-                if (!entry) return
-                if (entry.timer) clearTimeout(entry.timer)
-                watched.items.delete(inboxID)
+                const entry = items?.get(inboxID)
+                if (!items || !entry) return
+                clearTimeout(entry.timer)
+                items.delete(inboxID)
+                if (items.size === 0) this.#pending.delete(sessionID)
                 return
             }
         }
     }
 
-    #setSteer(watched: Watched, entry: Item, steer: boolean): void {
+    #setSteer(sessionID: string, entry: Item, steer: boolean): void {
         if (entry.steer === steer) return
         entry.steer = steer
         if (!steer) {
@@ -110,19 +122,11 @@ export class SteerWatch {
             entry.timer = undefined
             entry.due = true
             try {
-                watched.onDue()
+                this.#watched.get(sessionID)?.onDue()
             } catch {
                 // The caller's problem must not break event delivery.
             }
         }, this.#delay)
         entry.timer.unref?.()
-    }
-
-    #drop(sessionID: string): void {
-        const watched = this.#watched.get(sessionID)
-        if (!watched) return
-        this.#watched.delete(sessionID)
-        for (const item of watched.items.values()) if (item.timer) clearTimeout(item.timer)
-        watched.items.clear()
     }
 }

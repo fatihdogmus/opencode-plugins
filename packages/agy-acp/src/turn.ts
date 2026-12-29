@@ -131,6 +131,8 @@ export class TurnTranslator {
     readonly #tools = new Map<string, ToolState>()
     #open: { kind: "text" | "reasoning"; id: string } | undefined
     #blocks = 0
+    /** Whether the message has what OpenCode counts as visible output: a tool call or a text that is not blank. */
+    #visible = false
     #contextUsed: number | undefined
     readonly #showTools: boolean
     readonly #nativeTools: boolean
@@ -152,6 +154,15 @@ export class TurnTranslator {
         return true
     }
 
+    /**
+     * Whether the message can end here while agy goes on with the turn. Not before it has visible output: OpenCode answers
+     * a message with reasoning alone with a "no visible output" prompt of its own instead of delivering the waiting one.
+     * Not within a text either: a subagent's parent gets the last message only, so a report cut in two would lose its start.
+     */
+    get canHandOver(): boolean {
+        return this.#visible && this.#open?.kind !== "text" && this.quiet
+    }
+
     update(update: SessionUpdate): StreamPart[] {
         switch (update.sessionUpdate) {
             case "agent_message_chunk":
@@ -160,7 +171,9 @@ export class TurnTranslator {
                 return this.#chunk("reasoning", update.content as ContentChunk | undefined)
             case "tool_call":
             case "tool_call_update":
-                return this.#showTools && !isChildToolCall(update.toolCallId, this.#sessionId) ? this.#tool(update) : []
+                if (isChildToolCall(update.toolCallId, this.#sessionId)) return []
+                // A tool call ends the text before it, also when it is not shown.
+                return this.#showTools ? this.#tool(update) : this.#close()
             case "notice":
                 return this.#notice(update)
             case "usage_update":
@@ -196,6 +209,7 @@ export class TurnTranslator {
 
     #chunk(kind: "text" | "reasoning", content: ContentChunk | undefined): StreamPart[] {
         if (content?.type !== "text" || !content.text) return []
+        if (kind === "text" && content.text.trim()) this.#visible = true
         const parts: StreamPart[] = []
         if (this.#open?.kind !== kind) {
             parts.push(...this.#close())
@@ -241,6 +255,7 @@ export class TurnTranslator {
             const call = displayCall(update.name ?? update.kind ?? "tool", update.title, update.rawInput, this.#nativeTools)
             tool = { name: call.name, command: update.name === "run_command" || update.kind === "execute", settled: false }
             this.#tools.set(id, tool)
+            this.#visible = true
             parts.push(...this.#close(), {
                 type: "tool-call",
                 toolCallId: id,

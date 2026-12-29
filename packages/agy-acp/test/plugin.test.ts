@@ -360,10 +360,10 @@ test("setup follows the session inbox: a steer message hands over a running turn
         headers: {},
     })
     const language = await run(state, "aisdk.language", { model: { id: "gemini-4-neon" }, sdk: {}, options: {} })
-    const prompt = [{ role: "user", content: [{ type: "text", text: "STEPS text:a wait:g1 text:b" }] }]
+    const prompt = [{ role: "user", content: [{ type: "text", text: "STEPS text:a think:t wait:g1 text:b" }] }]
     const { stream } = await language.language.doStream({ prompt, headers: request.headers })
     const parts = collect(stream)
-    await waitFor(() => stepsSeen(log).includes("text:a"), 3000, "the first chunk")
+    await waitFor(() => stepsSeen(log).includes("think:t"), 3000, "the thought")
     // The event arrives through the plugin's own subscription, like OpenCode's.
     state.push({
         type: "session.inbox.enqueued",
@@ -420,8 +420,8 @@ async function execution(t: TestContext) {
 for (const type of ["interrupted", "succeeded", "failed"] as const) {
     test(`session.execution.${type} cancels the agy turn that was handed over, at once`, async (t) => {
         const { state, log, start, steer } = await execution(t)
-        const parts = start("ses_e", "STEPS text:a wait:never")
-        await waitFor(() => stepsSeen(log).includes("text:a"), 3000, "the first chunk")
+        const parts = start("ses_e", "STEPS text:a think:t wait:never")
+        await waitFor(() => stepsSeen(log).includes("think:t"), 3000, "the thought")
         steer("ses_e")
         assert.equal(((await parts).at(-1) as any).finishReason.raw, "handover")
         assert.equal(received(log, "session/cancel").length, 0)

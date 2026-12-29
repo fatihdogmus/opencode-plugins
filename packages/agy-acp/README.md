@@ -75,7 +75,8 @@ When OpenCode starts the subagent, the plugin creates a new agy session for the 
 and OpenCode's instructions (AGENTS.md and configured instruction files) to agy's system prompt through agy's supported
 `_meta.antigravity.systemPrompt.append` channel. agy keeps its own identity prompt; the plugin only adds to it. OpenCode
 instructions that describe OpenCode's own tools (Code Mode, skills, MCP guidance) are left out, because agy does not
-have those tools.
+have those tools. The text tells agy so, and to read a skill's `SKILL.md` file or run a command its instructions name
+where such a tool is missing.
 
 ### Work outside the session directory
 
@@ -108,11 +109,13 @@ Only existing directories outside the session directory are added. Writes there 
   `list_dir` as `read` (with `offset`/`limit` from agy's line range), `edit_file` as `edit` (several replacements in
   one card, the gaps between them elided as `…`), `write_file` as `write`, `run_command` as `shell` (agy's summary as
   the description), `grep_search` as `grep`, `find_by_name` as `glob`, `read_url_content` as `webfetch` and
-  `search_web` as `websearch`. Other tools, and calls whose arguments do not map cleanly, stay `agy_<tool>` with agy's
-  own arguments. agy still runs every one of them; OpenCode only shows them. Results are plain text: agy's
+  `search_web` as `websearch`. Other tools, and calls whose arguments do not map cleanly (such as a `write_file` that
+  appends), stay `agy_<tool>` with agy's own arguments. agy still runs every one of them; OpenCode only shows them. Results are plain text: agy's
   `{"output": "…"}` wrapping is removed and line endings are normalized. In a `shell` card, agy's header (`Command
   exited with code 0.` and the duration of long commands) is removed too. A command with a non-zero exit code shows as
   failed and keeps the header. Tool calls of agy's own subagents are not shown; the call that launched them is.
+- **Session ID.** agy's commands have the OpenCode session's ID in `OPENCODE_SESSION_ID`, as in OpenCode's own shell, so
+  scripts that call OpenCode's API for the current session work.
 - **Startup.** The plugin introduces itself to agy as `opencode-agy-acp`, selects the `authMethod` sign-in, and sends the
   chosen model before every turn, because agy can name a model as current that it has not loaded.
 - **Permissions.** agy's `session/request_permission` is checked with `ctx.permission.assert` for the calling session and
@@ -124,10 +127,12 @@ Only existing directories outside the session directory are added. Writes there 
   `--dangerously-skip-permissions`. If agy asks the plugin to read a file for it (`fs/read_text_file`), the same `read`
   and `external_directory` rules decide.
 - **Messages sent during a turn.** A message sent to a session whose agy turn is running (a follow-up to a running
-  subagent, or a steering message typed in the session) reaches agy during the turn instead of after it. Once the
-  message has waited a moment, the plugin ends the current OpenCode message at the next point where no agy tool call is
-  in flight. OpenCode then delivers the message and starts the next one, which continues the same agy turn: agy is not
-  cancelled and reads the message at its next model call. A message sent as `queue` still waits for the turn's end. The
+  subagent, or a steering message typed in the session) reaches agy during the turn instead of after it, also when it was
+  sent while agy was starting. Once the message has waited a moment, the plugin ends the current OpenCode message at the
+  next point where it has visible output (a text or a tool call), agy is not writing a text and no agy tool call is in
+  flight. OpenCode then delivers the message and starts the next one, which continues the same agy turn: agy is not
+  cancelled and reads the message at its next model call. A message that arrives while agy writes its final text is
+  delivered after it, so a report is never cut in two. A message sent as `queue` still waits for the turn's end. The
   message that was ended early reports no usage, and the one that continues the turn reports the usage of both. If the
   session stops or is interrupted before OpenCode continues the turn, the agy turn is cancelled at once; 60 seconds
   without a continuation is the backstop.
@@ -202,6 +207,11 @@ agy is started as `agy acp --disable-telemetry`.
 
 ## Limitations
 
+- agy has none of OpenCode's own tools (`subagent`, `skill`, `question`, Code Mode) or MCP servers. A main session or an
+  orchestrator on an `agy` model can start OpenCode subagents only through commands: `POST /api/session` with its own
+  `OPENCODE_SESSION_ID` as `parentID`, then `POST /api/session/<id>/prompt`. The child's result returns to it as usual.
+- agy moves a command to the background after about 10 seconds and may write its reply before the command has finished,
+  then again after it. Both are in the same message.
 - Reads inside agy's workspace roots do not ask for permission, so OpenCode `read` rules apply only to reads agy asks
   about (outside its roots). The same holds for anything agy's own settings allow without asking.
 - Attachments other than text and images are not forwarded.

@@ -37,6 +37,17 @@ test("edit_file becomes edit, single or several replacements", () => {
     assert.equal(displayCall("edit_file", "File n", { Path: "/w/n.txt", Target: "a", Replacement: "" }).name, "edit")
 })
 
+test("a write_file that appends is not shown as a write, which would replace the file", () => {
+    for (const Append of [true, "True"]) {
+        assert.deepEqual(displayCall("write_file", "File b", { Path: "/w/b.rs", Content: "x", Append }), {
+            name: "agy_write_file",
+            input: { title: "File b", Path: "/w/b.rs", Content: "x", Append },
+            native: false,
+        })
+    }
+    assert.equal(displayCall("write_file", "File b", { Path: "/w/b.rs", Content: "x", Append: false }).name, "write")
+})
+
 test("write_file becomes write; search_web becomes websearch with its domain", () => {
     assert.deepEqual(displayCall("write_file", "File b", { Path: "/w/b.rs", Content: "x", Overwrite: "True" }), {
         name: "write",

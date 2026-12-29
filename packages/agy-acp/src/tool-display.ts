@@ -61,6 +61,8 @@ const MAPPERS: Readonly<Record<string, readonly [name: string, map: Mapper]>> = 
     view_file: ["read", readInput],
     list_dir: ["read", (args) => withPath(str(args, "DirectoryPath", "Path", "path"))],
     write_file: ["write", (args) => {
+        // `write` replaces the whole file; shown as one, an append would look as if the rest of the file was gone.
+        if (/^true$/i.test(String(args.Append))) return undefined
         const path = str(args, "Path", "TargetFile", "AbsolutePath", "FilePath", "path")
         const content = args.Content ?? args.CodeContent ?? args.content
         return path && typeof content === "string" ? { path, content } : undefined

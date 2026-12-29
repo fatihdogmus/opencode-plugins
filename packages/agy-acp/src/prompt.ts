@@ -220,7 +220,10 @@ export function buildSystemAppend(input: { agent?: string; agentPrompt?: string;
     const preamble = [
         "You are serving an OpenCode agent session through the Agent Client Protocol. The role and instructions below come",
         "from OpenCode and its user; follow them as your role contract. Do the work with your own tools. OpenCode tool names",
-        "they mention (subagent, execute, question, skill and the like) are not available to you; skip steps that need them.",
+        "they mention (subagent, execute, question, skill and the like) are not available to you. Instead of loading a skill,",
+        "read its SKILL.md file (user skills are in ~/.config/opencode/skills/<id>/). Where the instructions or a skill name",
+        "a command that does the same as a missing tool, run that command; otherwise skip the step and say so. The OpenCode",
+        "session you serve is in the environment variable OPENCODE_SESSION_ID of your commands.",
     ].join("\n")
     const text = `${preamble}\n\n${sections.join("\n\n")}`
     return text.length > limit ? `${text.slice(0, limit)}\n[truncated]` : text

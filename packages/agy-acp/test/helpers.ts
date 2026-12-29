@@ -27,6 +27,8 @@ export interface LogEntry {
     readonly childPid?: number
     readonly argv?: string[]
     readonly cwd?: string
+    /** `OPENCODE_SESSION_ID` in the fake's environment (`event: "start"`). */
+    readonly opencodeSession?: string
     /** A STEPS step the fake has executed (`event: "step"`). */
     readonly step?: string
 }

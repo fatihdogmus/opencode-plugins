@@ -76,6 +76,36 @@ test("quiet is false while a tool call is unsettled and true again once it compl
     assert.equal(translator.quiet, true)
 })
 
+test("a message can be handed over only with visible output, no text being written and no tool running", () => {
+    const chunk = (sessionUpdate: string, text: string) => ({ sessionUpdate, content: { type: "text", text } })
+    const translator = new TurnTranslator()
+    assert.equal(translator.canHandOver, false, "empty")
+    translator.update(chunk("agent_thought_chunk", "hm"))
+    assert.equal(translator.canHandOver, false, "reasoning alone")
+    translator.update(chunk("agent_message_chunk", "\n"))
+    translator.update(chunk("agent_thought_chunk", "hm"))
+    assert.equal(translator.canHandOver, false, "a blank text is not visible")
+    translator.update(chunk("agent_message_chunk", "hi"))
+    assert.equal(translator.canHandOver, false, "the text may go on")
+    translator.update(chunk("agent_thought_chunk", "hm"))
+    assert.equal(translator.canHandOver, true)
+    translator.update({ sessionUpdate: "tool_call", toolCallId: "a", name: "run_command", status: "in_progress" })
+    assert.equal(translator.canHandOver, false, "a tool runs")
+    translator.update({ sessionUpdate: "tool_call_update", toolCallId: "a", status: "completed" })
+    assert.equal(translator.canHandOver, true)
+
+    const tool = new TurnTranslator()
+    tool.update({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file", status: "completed" })
+    assert.equal(tool.canHandOver, true, "a tool call is visible output")
+
+    const hidden = new TurnTranslator({ showTools: false })
+    hidden.update({ sessionUpdate: "tool_call", toolCallId: "a", name: "read_file", status: "completed" })
+    assert.equal(hidden.canHandOver, false, "a hidden tool call is not")
+    hidden.update(chunk("agent_message_chunk", "hi"))
+    assert.deepEqual(hidden.update({ sessionUpdate: "tool_call", toolCallId: "b", name: "read_file", status: "in_progress" }).map((part) => part.type), ["text-end"])
+    assert.equal(hidden.canHandOver, true, "but it ends the text before it")
+})
+
 test("a handover finishes the message as a normal stop with raw handover and unknown usage", () => {
     const translator = new TurnTranslator()
     translator.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "so far" } })

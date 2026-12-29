@@ -7,6 +7,7 @@
 //   /compact                    (alone) compacts: a large usage_update (FAKE_AGY_COMPACT_USED, default 600000), no text
 //   STEPS <step> <step> ...     a multi-step turn the test can pace; steps run in order, separated by spaces:
 //                                 text:<word>   an agent_message_chunk
+//                                 think:<word>  an agent_thought_chunk
 //                                 used:<n>      a usage_update with that context occupancy
 //                                 tool:<id>     a run_command tool_call (in_progress) with that toolCallId
 //                                 done:<id>     its tool_call_update: completed, rawOutput { output, exit_code: 0 }
@@ -44,7 +45,7 @@ const LOG = process.env.FAKE_AGY_LOG
 const record = (entry) => {
     if (LOG) appendFileSync(LOG, `${JSON.stringify({ pid: process.pid, ...entry })}\n`)
 }
-record({ event: "start", argv: process.argv.slice(2), cwd: process.cwd() })
+record({ event: "start", argv: process.argv.slice(2), cwd: process.cwd(), opencodeSession: process.env.OPENCODE_SESSION_ID })
 
 if (process.env.FAKE_AGY_IGNORE_TERM === "1") process.on("SIGTERM", () => record({ event: "sigterm-ignored" }))
 if (process.env.FAKE_AGY_IGNORE_EOF === "1") setInterval(() => {}, 1000)
@@ -120,6 +121,7 @@ async function steps(id, sessionId, script) {
         const [kind, ...rest] = step.split(":")
         const value = rest.join(":")
         if (kind === "text") update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } })
+        else if (kind === "think") update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: value } })
         else if (kind === "used") update(sessionId, { sessionUpdate: "usage_update", used: Number(value), size: 1048576 })
         else if (kind === "tool") {
             update(sessionId, {

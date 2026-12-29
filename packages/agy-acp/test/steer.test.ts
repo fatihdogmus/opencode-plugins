@@ -118,31 +118,53 @@ test("a delivery change to steer arms a message and a change to queue disarms it
     assert.equal(watch.due, false)
 })
 
-test("events of unwatched sessions and events from before watch() are ignored", (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] })
-    const steers = new SteerWatch({ confirmDelay: DELAY })
-    steers.observe(enqueued("inb_early", "steer"))
-    let due = 0
-    const watch = steers.watch("ses_1", () => due++)
+test("messages of other sessions are ignored", (t) => {
+    const { steers, watch, calls } = setup(t)
     steers.observe(enqueued("inb_other", "steer", "user", "ses_2"))
-    // The early message is unknown to the watch: its later events change nothing.
-    steers.observe(changed("inb_early", "steer"))
     t.mock.timers.tick(DELAY * 4)
-    assert.equal(due, 0)
+    assert.equal(calls.length, 0)
     assert.equal(watch.due, false)
 })
 
-test("stop() clears pending timers and state; a replaced watch's handle cannot stop the new one", (t) => {
+test("a message from before watch() counts while it is pending", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] })
+    const steers = new SteerWatch({ confirmDelay: DELAY })
+    steers.observe(enqueued("inb_old", "steer"))
+    steers.observe(enqueued("inb_gone", "steer"))
+    t.mock.timers.tick(DELAY)
+    steers.observe(delivered("inb_gone"))
+    steers.observe(enqueued("inb_new", "steer"))
+    let due = 0
+    const watch = steers.watch("ses_1", () => due++)
+    assert.equal(watch.due, true, "inb_old has waited long enough already")
+    t.mock.timers.tick(DELAY)
+    assert.equal(due, 1, "inb_new became due during the watch")
+    steers.observe(delivered("inb_old"))
+    assert.equal(watch.due, true)
+    steers.observe(delivered("inb_new"))
+    assert.equal(watch.due, false)
+})
+
+test("clear() forgets pending messages and their timers", (t) => {
+    const { steers, watch, calls } = setup(t)
+    steers.observe(enqueued("inb_1", "steer"))
+    t.mock.timers.tick(DELAY)
+    steers.observe(enqueued("inb_2", "steer"))
+    steers.clear()
+    assert.equal(watch.due, false)
+    t.mock.timers.tick(DELAY * 4)
+    assert.equal(calls.length, 1)
+    assert.equal(watch.due, false)
+})
+
+test("a stopped watch reports nothing; a replaced watch's handle cannot stop the new one", (t) => {
     const { steers, watch, calls } = setup(t)
     steers.observe(enqueued("inb_1", "steer"))
     watch.stop()
     t.mock.timers.tick(DELAY * 4)
     assert.equal(calls.length, 0)
     assert.equal(watch.due, false)
-    // Events after stop() are ignored.
-    steers.observe(enqueued("inb_2", "steer"))
-    t.mock.timers.tick(DELAY * 4)
-    assert.equal(calls.length, 0)
+    steers.observe(delivered("inb_1"))
 
     const first = steers.watch("ses_1", () => calls.push(1))
     const second = steers.watch("ses_1", () => calls.push(2))

@@ -529,8 +529,9 @@ test("a steer message due while a tool runs hands the turn over once the tool se
 test("a steer message due while nothing runs ends the message at once", async (t) => {
     const h = harness(t, { steer: { confirmDelay: 30 } })
     const model = createLanguageModel("gemini-4-neon", h.deps)
-    const first = drain((await model.doStream(call([user("STEPS text:a wait:g1 text:b")], headers("ses_q")))).stream)
-    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    const first = drain((await model.doStream(call([user("STEPS text:a think:t wait:g1 text:b")], headers("ses_q")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("think:t"), 3000, "the thought")
+    await pause(50)
     h.steers!.observe(inbox("inb_1", "steer", "ses_q", "synthetic"))
     const parts1 = await first.parts
     assert.equal(parts1.at(-1)!.finishReason.raw, "handover")
@@ -538,9 +539,59 @@ test("a steer message due while nothing runs ends the message at once", async (t
     h.release("g1")
     await waitFor(() => readLog(h.log).some((entry) => entry.event === "turn-end"), 3000, "the turn to end")
     h.steers!.observe(promoted("inb_1", "ses_q"))
-    const parts2 = await collect((await model.doStream(call([user("STEPS text:a wait:g1 text:b"), assistant("a"), user("more")], headers("ses_q")))).stream)
+    const parts2 = await collect((await model.doStream(call([user("STEPS text:a think:t wait:g1 text:b"), assistant("a"), user("more")], headers("ses_q")))).stream)
     assert.equal(textOf(parts2 as never), "bsteered: no steeringecho: more")
     assert.equal((parts2.at(-1) as Part).usage.inputTokens.noCache, 200)
+})
+
+test("a steer message sent while agy starts hands the turn over like a later one", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 } })
+    // The message arrives before the agy session exists, and with it before the turn's watch.
+    const resolveContext: ModelDependencies["resolveContext"] = async (...args) => {
+        h.steers!.observe(inbox("inb_1", "steer", "ses_early"))
+        await pause(100)
+        return h.deps.resolveContext(...args)
+    }
+    const model = createLanguageModel("gemini-4-neon", { ...h.deps, resolveContext })
+    const parts = (await drain((await model.doStream(call([user("STEPS tool:t1 done:t1 wait:g1 text:b")], headers("ses_early")))).stream).parts) as Part[]
+    assert.equal(parts.at(-1)!.finishReason.raw, "handover")
+    assert.deepEqual(toolIds(parts, "tool-result"), ["t1"])
+})
+
+test("a message with reasoning alone is not handed over: OpenCode would take it for an empty reply", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const first = drain((await model.doStream(call([user("STEPS think:t wait:g1 tool:t1 done:t1 wait:g2")], headers("ses_v")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("think:t"), 3000, "the thought")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_v"))
+    await pause(150)
+    assert.equal(first.state.ended, false, "nothing visible yet")
+    h.release("g1")
+    const parts = await first.parts
+    assert.equal(parts.at(-1)!.finishReason.raw, "handover")
+    assert.deepEqual(toolIds(parts, "tool-result"), ["t1"])
+})
+
+test("a text agy is writing is not cut in two: a final report stays in one message", async (t) => {
+    const h = harness(t, { steer: { confirmDelay: 30 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const first = drain((await model.doStream(call([user("STEPS text:re wait:g1 text:port")], headers("ses_t")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("text:re"), 3000, "the start of the report")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_t"))
+    await pause(150)
+    assert.equal(first.state.ended, false)
+    h.release("g1")
+    const parts = await first.parts
+    assert.equal(parts.at(-1)!.finishReason.raw, "end_turn")
+    assert.equal(textOf(parts as never), "reportsteered: no steering")
+})
+
+test("agy's commands know their OpenCode session", async (t) => {
+    const h = harness(t, { env: { OPENCODE_SESSION_ID: "ses_of_the_service" } })
+    await turn(h, "ses_env1", [user("x")])
+    await turn(h, "ses_env2", [user("x")])
+    const starts = readLog(h.log).filter((entry) => entry.event === "start")
+    assert.deepEqual(starts.map((entry) => entry.opencodeSession), ["ses_env1", "ses_env2"])
 })
 
 test("without a due steer message the turn runs as before, in one message", async (t) => {
@@ -565,8 +616,8 @@ test("without a due steer message the turn runs as before, in one message", asyn
 test("a steer message delivered or cancelled before the confirmation delay causes no handover", async (t) => {
     const h = harness(t, { steer: { confirmDelay: 150 } })
     const model = createLanguageModel("gemini-4-neon", h.deps)
-    const first = drain((await model.doStream(call([user("STEPS text:a wait:g1 text:b")], headers("ses_d")))).stream)
-    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    const first = drain((await model.doStream(call([user("STEPS text:a think:t wait:g1 text:b")], headers("ses_d")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("think:t"), 3000, "the thought")
     h.steers!.observe(inbox("inb_1", "steer", "ses_d"))
     h.steers!.observe(inbox("inb_2", "steer", "ses_d"))
     await pause(20)
@@ -584,8 +635,8 @@ test("a steer message delivered or cancelled before the confirmation delay cause
 test("a steer message of another session does not hand over this turn", async (t) => {
     const h = harness(t, { steer: { confirmDelay: 30 } })
     const model = createLanguageModel("gemini-4-neon", h.deps)
-    const first = drain((await model.doStream(call([user("STEPS text:a wait:g1 text:b")], headers("ses_o")))).stream)
-    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    const first = drain((await model.doStream(call([user("STEPS text:a think:t wait:g1 text:b")], headers("ses_o")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("think:t"), 3000, "the thought")
     h.steers!.observe(inbox("inb_1", "steer", "ses_other"))
     await pause(120)
     assert.equal(first.state.ended, false)
@@ -596,9 +647,10 @@ test("a steer message of another session does not hand over this turn", async (t
 test("/compact is not sent while a handed-over turn is carried", async (t) => {
     const h = harness(t, { steer: { confirmDelay: 30 }, compactAt: 1000 })
     const model = createLanguageModel("gemini-4-neon", h.deps)
-    const script = "STEPS used:5000 text:a wait:g1 text:b"
+    const script = "STEPS used:5000 text:a think:t wait:g1 text:b"
     const first = drain((await model.doStream(call([user(script)], headers("ses_k")))).stream)
-    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    await waitFor(() => stepsSeen(h.log).includes("think:t"), 3000, "the thought")
+    await pause(50)
     h.steers!.observe(inbox("inb_1", "steer", "ses_k"))
     assert.equal((await first.parts).at(-1)!.finishReason.raw, "handover")
     h.steers!.observe(promoted("inb_1", "ses_k"))
@@ -617,9 +669,10 @@ test("an interrupt before the next message sends its prompt cancels the carried 
     // The handover grace is far away: only the interrupt can cancel in time.
     const h = harness(t, { steer: { confirmDelay: 30, handoverGrace: 30_000 } })
     const model = createLanguageModel("gemini-4-neon", h.deps)
-    const script = "STEPS text:a wait:never"
+    const script = "STEPS text:a think:t wait:never"
     const first = drain((await model.doStream(call([user(script)], headers("ses_i")))).stream)
-    await waitFor(() => stepsSeen(h.log).includes("text:a"), 3000, "the first chunk")
+    await waitFor(() => stepsSeen(h.log).includes("think:t"), 3000, "the thought")
+    await pause(50)
     h.steers!.observe(inbox("inb_1", "steer", "ses_i"))
     assert.equal((await first.parts).at(-1)!.finishReason.raw, "handover")
     assert.equal(received(h.log, "session/cancel").length, 0)
