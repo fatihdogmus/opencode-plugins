@@ -12,6 +12,9 @@
 //                                 tool:<id>     a run_command tool_call (in_progress) with that toolCallId
 //                                 done:<id>     its tool_call_update: completed, rawOutput { output, exit_code: 0 }
 //                                 exit3:<id>    the same with exit_code 3
+//                                 call:<tool>=<json>  calls a tool of the session's first MCP server, without waiting
+//                                 results       waits for the open calls and streams each result as `[<text>]` (`[!<text>]`
+//                                               for an error), in call order
 //                                 wait:<name>   waits until the file $FAKE_AGY_GATES/<name> exists (a cancel ends the turn)
 //                                 sleep:<ms>    waits that long
 //                               and logs {event: "step", step} after each step and {event: "turn-end"} when the turn ends
@@ -33,6 +36,7 @@
 // Env: FAKE_AGY_RESUME=fail rejects session/resume; FAKE_AGY_IGNORE_EOF=1 keeps running after stdin closes;
 // FAKE_AGY_IGNORE_TERM=1 ignores SIGTERM; FAKE_AGY_CHILD=1 starts a grandchild process and logs its pid;
 // FAKE_AGY_HANG=<method> never answers that request; FAKE_AGY_AUTHENTICATE=fail fails authenticate;
+// FAKE_AGY_MCP=off does not advertise HTTP MCP servers;
 // FAKE_AGY_AUTH=fail fails session/new with agy's auth error; FAKE_AGY_COMPACT=error|refuse|slow makes /compact fail
 // with an RPC error, end with `refusal`, or wait for session/cancel.
 import { spawn } from "node:child_process"
@@ -114,7 +118,42 @@ const steerable = new Map()
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** The MCP servers of `session/new` or `session/resume`, by session. */
+const mcpServers = new Map()
+let mcpCalls = 0
+
+/** Calls an MCP tool as agy does: the permission request and tool_call updates around a `tools/call` over HTTP. */
+async function callTool(sessionId, name, args) {
+    const server = mcpServers.get(sessionId)[0]
+    const id = ++mcpCalls
+    const call = {
+        toolCallId: `mcp-${id}`,
+        name: "call_mcp_tool",
+        title: `MCP Tool ${name}`,
+        kind: "execute",
+        rawInput: { Arguments: args, ServerName: server.name, ToolName: name },
+    }
+    update(sessionId, { sessionUpdate: "tool_call", ...call, status: "in_progress" })
+    const answer = await ask("session/request_permission", {
+        sessionId,
+        toolCall: { ...call, status: "pending" },
+        options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }],
+    })
+    if (answer.outcome?.optionId !== "allow") return "!not permitted"
+    const response = await fetch(server.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...Object.fromEntries(server.headers.map((header) => [header.name, header.value])) },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
+    })
+    const data = (await response.text()).split("\n").find((line) => line.startsWith("data: "))
+    const { result } = JSON.parse(data.slice("data: ".length))
+    record({ event: "mcp-result", name, result })
+    update(sessionId, { sessionUpdate: "tool_call_update", ...call, status: result.isError ? "failed" : "completed", rawOutput: "raw" })
+    return `${result.isError ? "!" : ""}${result.content.map((part) => part.text ?? part.type).join(",")}`
+}
+
 async function steps(id, sessionId, script) {
+    let open = []
     const turn = { id, steered: [] }
     steerable.set(sessionId, turn)
     for (const step of script.split(" ").filter(Boolean)) {
@@ -136,6 +175,14 @@ async function steps(id, sessionId, script) {
         } else if (kind === "done" || kind === "exit3") {
             const rawOutput = { output: "ok", exit_code: kind === "done" ? 0 : 3 }
             update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: value, status: "completed", rawOutput })
+        } else if (kind === "call") {
+            const at = value.indexOf("=")
+            open.push(callTool(sessionId, value.slice(0, at), JSON.parse(value.slice(at + 1))))
+        } else if (kind === "results") {
+            for (const text of await Promise.all(open)) {
+                update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `[${text}]` } })
+            }
+            open = []
         } else if (kind === "wait" || kind === "sleep") {
             const gate = kind === "wait" ? join(process.env.FAKE_AGY_GATES ?? ".", value) : undefined
             const until = kind === "sleep" ? Date.now() + Number(value) : undefined
@@ -347,6 +394,7 @@ lines.on("line", (line) => {
                     protocolVersion: 1,
                     agentCapabilities: {
                         loadSession: true,
+                        ...(process.env.FAKE_AGY_MCP === "off" ? {} : { mcpCapabilities: { http: true } }),
                         sessionCapabilities: { resume: {}, close: {}, additionalDirectories: {} },
                         _meta: { antigravity: { systemPrompt: { append: true } } },
                     },
@@ -361,6 +409,7 @@ lines.on("line", (line) => {
                 return
             }
             const sessionId = `fake-${process.pid}-${++sessions}`
+            mcpServers.set(sessionId, params.mcpServers)
             state.set(sessionId, { model: "gemini-4-neon", thought_level: "high" })
             send({
                 id,
@@ -378,6 +427,7 @@ lines.on("line", (line) => {
                 return
             }
             state.set(params.sessionId, { model: "gemini-4-neon", thought_level: "high" })
+            mcpServers.set(params.sessionId, params.mcpServers)
             send({ id, result: { configOptions: configOptions(params.sessionId) } })
             return
         }

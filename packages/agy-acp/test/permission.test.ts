@@ -47,6 +47,10 @@ test("permissionPath is relative inside the directory and absolute outside", () 
     assert.equal(permissionPath("/work/project", paths), ".")
     assert.equal(permissionPath("/work/project/a/b", paths), "a/b")
     assert.equal(permissionPath("/work/projectx/a", paths), "/work/projectx/a")
+    assert.equal(permissionPath("/work", paths), "/work")
+    // A name that starts with two dots is not the parent directory.
+    assert.equal(permissionPath("/work/project/..cache/a", paths), "..cache/a")
+    assert.deepEqual(permissionChecks({ toolCall: { kind: "edit", locations: [{ path: "/work/project/..cache/a" }] } }, paths).map((check) => check.action), ["edit"])
 })
 
 test("selectOption answers once and never with allow-always", () => {

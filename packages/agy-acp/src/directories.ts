@@ -2,7 +2,7 @@
 // OpenCode itself treats as reachable, passed as ACP `additionalDirectories`.
 import { statSync } from "node:fs"
 import { homedir } from "node:os"
-import { isAbsolute, join, relative, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 
 export interface PermissionRule {
     readonly action: string
@@ -51,9 +51,10 @@ function isDirectory(path: string): boolean {
     }
 }
 
-function within(path: string, directory: string): boolean {
+/** Whether an absolute path is the directory or inside it. A name may start with two dots, such as `..cache`. */
+export function within(path: string, directory: string): boolean {
     const rel = relative(directory, path)
-    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+    return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
 /**
@@ -63,7 +64,8 @@ function within(path: string, directory: string): boolean {
 export function workspaceRoots(sources: RootSources): WorkspaceRoots {
     const cwd = resolve(sources.directory)
     const candidates = [
-        ...sources.configured.map((path) => resolve(expandHome(path))),
+        // A relative one belongs to the session's directory, not to wherever OpenCode's service was started.
+        ...sources.configured.map((path) => resolve(cwd, expandHome(path))),
         ...sources.worktrees.map((path) => resolve(path)),
         ...sources.rules
             .filter((rule) => rule.action === "external_directory" && rule.effect === "allow")

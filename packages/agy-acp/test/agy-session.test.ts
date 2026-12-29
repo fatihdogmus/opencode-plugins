@@ -25,6 +25,8 @@ async function open(
         env?: Record<string, string>
         handoverGrace?: number
         permission?: (signal: AbortSignal) => Promise<PermissionOutcome>
+        inactivityTimeout?: number
+        onLateReply?: (text: string) => void
     } = {},
 ): Promise<Opened> {
     const dir = tempDir()
@@ -44,6 +46,8 @@ async function open(
         log: (message) => void logs.push(message),
         stopTimings: { graceful: 300, terminate: 300 },
         ...(options.handoverGrace !== undefined ? { handoverGrace: options.handoverGrace } : {}),
+        ...(options.inactivityTimeout !== undefined ? { inactivityTimeout: options.inactivityTimeout } : {}),
+        ...(options.onLateReply ? { onLateReply: options.onLateReply } : {}),
     })
     t.after(async () => {
         await session.close()
@@ -63,6 +67,7 @@ async function open(
 }
 
 const blocks = (text: string) => [{ type: "text" as const, text }]
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** What an update says: chunk text, or `tool:<id>` / `done:<id>` for tool calls. */
 function describe(update: SessionUpdate): string {
@@ -232,6 +237,67 @@ test("a prompt re-attaching in time is not cancelled by the grace period", async
     release("g1")
     assert.equal((await two).stopReason, "end_turn")
     assert.equal(received(log, "session/cancel").length, 0)
+})
+
+test("each detach has its own grace period: that of an earlier one does not cut it short", async (t) => {
+    const { session, log } = await open(t, { handoverGrace: 500 })
+    const seen: string[] = []
+    const one = session.prompt(blocks("STEPS text:a wait:never"), (update) => seen.push(describe(update)), undefined)
+    await waitFor(() => seen.includes("a"), 3000, "the first chunk")
+    assert.equal(session.detach(), true)
+    await one
+    const two = session.prompt(blocks("steer"), () => {}, undefined)
+    await waitFor(() => steersSeen(log) === 1, 3000, "agy to take the steering")
+    await pause(300)
+    assert.equal(session.detach(), true)
+    await two
+    await pause(350)
+    assert.equal(received(log, "session/cancel").length, 0, "the first grace period is over, the second is not")
+    await waitFor(() => received(log, "session/cancel").length === 1, 3000, "session/cancel")
+})
+
+test("text of a carried turn that agy ended and nobody took over is delivered as a late reply", async (t) => {
+    const late: string[] = []
+    const { session, release } = await open(t, { handoverGrace: 400, onLateReply: (text) => late.push(text) })
+    // With text that came after the end of the turn, when the grace period is over.
+    const one = session.prompt(blocks("LATE the build is done"), (update) => void (describe(update) === "ended" && session.detach()), undefined)
+    assert.equal((await one).stopReason, "handover")
+    await waitFor(() => late.length === 1, 3000, "the late reply")
+    assert.deepEqual(late, ["the build is done"])
+    assert.equal(session.carrying, false)
+
+    // While a tool result is awaited the text waits for the next prompt, until it is known that none will come.
+    const start = async (gate: string) => {
+        await session.prompt(blocks(`STEPS text:a wait:${gate} text:b tool:t1 done:t1`), () => void session.detach({ wait: true }), undefined)
+        release(gate)
+        await waitFor(() => !session.busy, 3000, "the carried turn to end")
+        await pause(500)
+        assert.equal(session.awaited, true)
+    }
+    await start("g1")
+    assert.equal(late.length, 1)
+    session.releaseCarried({ deliver: true })
+    assert.deepEqual(late.slice(1), ["b\n\nsteered: no steering"])
+
+    // After an interrupt it is not delivered, not even when the process stops; a next prompt would still show it.
+    await start("g2")
+    session.releaseCarried({ deliver: false })
+    assert.deepEqual([session.awaited, session.carrying], [false, true])
+    await session.close()
+    assert.equal(late.length, 2)
+})
+
+test("a tool call that a carried turn left open does not switch the inactivity check off for the next turn", async (t) => {
+    const { session, release } = await open(t, { inactivityTimeout: 200 })
+    const one = session.prompt(blocks("STEPS tool:t1 wait:g1"), (update) => void (update.toolCallId === "t1" && session.detach()), undefined)
+    assert.equal((await one).stopReason, "handover")
+    release("g1")
+    await waitFor(() => !session.busy, 3000, "the carried turn to end")
+    const two = session.prompt(blocks("SILENT"), () => {}, undefined).then(
+        () => "ended",
+        (error: Error) => error.name,
+    )
+    assert.equal(await Promise.race([two, pause(3000).then(() => "still waiting")]), "AgyInactiveError")
 })
 
 test("a second prompt while another call is attached still throws", async (t) => {

@@ -4,7 +4,8 @@ import { RpcError } from "./rpc.ts"
 import type { PermissionOutcome, PermissionRequest } from "./permission.ts"
 import type { ReadRequest } from "./client-files.ts"
 import type { ContentBlock } from "./prompt.ts"
-import { sumUsage, type PromptResponse, type SessionUpdate } from "./turn.ts"
+import type { ToolBridge } from "./tool-bridge.ts"
+import { CarriedTools, sumUsage, type PromptResponse, type SessionUpdate } from "./turn.ts"
 
 /** How long agy may take to answer each request that starts a session, in ms. */
 const DEFAULT_STARTUP_TIMEOUT = 90_000
@@ -27,6 +28,8 @@ export interface OpenOptions {
     readonly additionalDirectories: readonly string[]
     /** Appended to agy's system prompt (agy's `_meta.antigravity.systemPrompt.append`), on a new session only. */
     readonly systemAppend?: string
+    /** OpenCode's tools for this session, closed with it, and the `systemAppend` to use instead when agy can take them. */
+    readonly tools?: { readonly bridge: ToolBridge; readonly systemAppend?: string }
     /** An earlier ACP session to reopen with `session/resume`; a new session starts when that fails. */
     readonly resumeId?: string
     /** Answers agy's permission requests. */
@@ -45,6 +48,8 @@ export interface OpenOptions {
     readonly inactivityTimeout?: number
     /** Receives text agy sent while no turn was running, once it is complete. */
     readonly onLateReply?: (text: string) => void
+    /** Stops agy, and fails the opening, while the session is still being opened. */
+    readonly signal?: AbortSignal
 }
 
 /** agy sent nothing for `inactivityTimeout` ms during a turn. */
@@ -86,6 +91,8 @@ interface Run {
     call?: Call
     /** True from `detach()` until the next `prompt()` takes the turn over (also when the turn ended by itself meanwhile). */
     carried: boolean
+    /** Whether the next `prompt()` is expected however long it takes (`detach({ wait: true })`). */
+    awaited: boolean
     /** Updates received while no call follows the turn. */
     readonly buffer: SessionUpdate[]
     /** The turn's requests whose result no call has reported yet. */
@@ -142,6 +149,10 @@ export class AgySession {
     readonly resumed: boolean
     /** The `session/new` or `session/resume` response (catalog, config options). */
     readonly response: SessionResponse
+    /** OpenCode's tools, if agy was given them. */
+    readonly tools: ToolBridge | undefined
+    /** agy's tool calls that outlast the OpenCode message they began in. */
+    readonly carriedTools = new CarriedTools()
     #config = new Map<string, string>()
     #offeredValues = new Map<string, string[]>()
     #run: Run | undefined
@@ -161,8 +172,10 @@ export class AgySession {
     #late = ""
     #lateTimer: NodeJS.Timeout | undefined
 
-    private constructor(process: AgyProcess, id: string, resumed: boolean, response: SessionResponse, settings: OpenOptions) {
+    private constructor(process: AgyProcess, id: string, resumed: boolean, response: SessionResponse, settings: OpenOptions, tools: ToolBridge | undefined) {
         this.process = process
+        this.tools = tools
+        if (tools) tools.accepts = () => this.#run !== undefined && !this.#run.controller.signal.aborted && this.busy
         this.id = id
         this.resumed = resumed
         this.response = response
@@ -207,14 +220,21 @@ export class AgySession {
         const startupTimeout = options.startupTimeout ?? DEFAULT_STARTUP_TIMEOUT
         let agy: AgyProcess
         try {
+            options.signal?.throwIfAborted()
             agy = await AgyProcess.start(options.launch, handlers, {
                 version: options.clientVersion,
                 readTextFile: options.readTextFile !== undefined,
                 startupTimeout,
+                stopTimings: options.stopTimings,
+                signal: options.signal,
             })
         } catch (error) {
+            options.tools?.bridge.close()
             throw wrapStartError(error)
         }
+        const abort = () => void agy.stop(options.stopTimings)
+        options.signal?.addEventListener("abort", abort, { once: true })
+        if (options.signal?.aborted) abort()
         try {
             const authMethod = options.authMethod
             if (authMethod && agy.initializeResult.authMethods?.some((method) => method.id === authMethod)) {
@@ -229,12 +249,19 @@ export class AgySession {
             if (options.additionalDirectories.length > 0 && !canAddDirectories) {
                 options.log?.("agy does not advertise additionalDirectories; extra roots are not passed", options.additionalDirectories)
             }
-            if (options.systemAppend && !canAppend) {
+            let tools = options.tools?.bridge
+            if (tools && capabilities?.mcpCapabilities?.http !== true) {
+                options.log?.("agy does not advertise HTTP MCP servers; it gets none of OpenCode's tools")
+                tools.close()
+                tools = undefined
+            }
+            const systemAppend = tools ? options.tools?.systemAppend : options.systemAppend
+            if (systemAppend && !canAppend) {
                 options.log?.("agy does not advertise systemPrompt.append; the agent instructions are not delivered")
             }
             const base = {
                 cwd: options.cwd,
-                mcpServers: [],
+                mcpServers: tools ? [tools.entry] : [],
                 ...(canAddDirectories && options.additionalDirectories.length > 0
                     ? { additionalDirectories: [...options.additionalDirectories] }
                     : {}),
@@ -260,20 +287,21 @@ export class AgySession {
                     "session/new",
                     {
                         ...base,
-                        ...(options.systemAppend && canAppend
-                            ? { _meta: { antigravity: { systemPrompt: { append: options.systemAppend } } } }
-                            : {}),
+                        ...(systemAppend && canAppend ? { _meta: { antigravity: { systemPrompt: { append: systemAppend } } } } : {}),
                     },
                     startupTimeout,
                 )
             }
             if (!response?.sessionId) throw new Error("agy did not return a session ID")
-            session = new AgySession(agy, response.sessionId, resumed, response, options)
+            session = new AgySession(agy, response.sessionId, resumed, response, options, tools)
             for (const update of pendingUpdates) session.#receive(update)
             return session
         } catch (error) {
+            options.tools?.bridge.close()
             await agy.stop(options.stopTimings)
             throw wrapStartError(error)
+        } finally {
+            options.signal?.removeEventListener("abort", abort)
         }
     }
 
@@ -293,6 +321,12 @@ export class AgySession {
     /** True from a successful `detach()` until the next `prompt()` takes the turn over; its updates are buffered meanwhile. */
     get carrying(): boolean {
         return this.#run?.carried === true
+    }
+
+    /** Whether a next `prompt()` is expected to take a turn over, so the process has to stay, also once agy has ended the turn. */
+    get awaited(): boolean {
+        const run = this.#run
+        return run?.carried === true && (run.awaited || run.handoverTimer !== undefined)
     }
 
     /** Whether a turn of this process was cancelled. Such a process is replaced: agy may be stuck or still be working on it. */
@@ -341,7 +375,8 @@ export class AgySession {
      *
      * After `detach()` the next call takes the running turn over: it first replays the updates buffered meanwhile, then
      * sends its prompt, which agy reads at its next model call (or runs as a new turn if the old one has ended), and its
-     * result carries the usage of the earlier requests of the turn too.
+     * result carries the usage of the earlier requests of the turn too. Without blocks it sends nothing and only follows
+     * the turn to its end.
      */
     async prompt(
         blocks: readonly ContentBlock[],
@@ -356,12 +391,16 @@ export class AgySession {
             if (carried) this.#cancelRun(carried, cancelGrace)
             return { stopReason: "cancelled" }
         }
+        if (blocks.length === 0 && (!carried || carried.controller.signal.aborted)) throw new Error("agy runs no turn to continue")
         const run = carried ?? this.#startRun()
+        // The tool calls a turn left open when it ended say nothing about the turn that starts now.
+        if (run.controller.signal.aborted || run.sent.every((sent) => sent.settled)) this.#openTools.clear()
         // A turn cancelled while it was carried is over: the prompt starts a new one.
         if (run.controller.signal.aborted) run.controller = new AbortController()
         if (run.handoverTimer) clearTimeout(run.handoverTimer)
         run.handoverTimer = undefined
         run.carried = false
+        run.awaited = false
         run.cancelGrace = cancelGrace
         const call: Call = { listener: onUpdate, handedOver: false }
         run.call = call
@@ -373,7 +412,7 @@ export class AgySession {
             for (const update of run.buffer.splice(0)) onUpdate(update)
             // Cancelled while replaying: the prompt is not sent.
             if (run.controller.signal.aborted) return { stopReason: "cancelled" }
-            const own = this.#send(run, blocks)
+            const own = blocks.length > 0 ? this.#send(run, blocks) : run.sent.at(-1)!
             call.own = own
             const handedOver = new Promise<true>((resolve) => (call.handOver = () => resolve(true)))
             if ((await Promise.race([own.done, handedOver])) === true) return { stopReason: "handover" }
@@ -398,22 +437,28 @@ export class AgySession {
     /**
      * Lets the attached `prompt()` call return at once with `handover` while agy keeps running the turn; updates are
      * buffered, permission requests are still answered, and the next `prompt()` takes the turn over. Without that
-     * call within `handoverGrace` ms the turn is cancelled. Returns false, and does nothing, unless a call is attached
-     * and its request was sent and not answered yet.
+     * call within `handoverGrace` ms the turn is cancelled (or, if agy has ended it by then, its text becomes a late reply),
+     * except with `wait`: an OpenCode tool, such as a question to the user, can run for hours. Returns false, and does
+     * nothing, unless a call is attached and its request was sent and not answered yet.
      */
-    detach(): boolean {
+    detach(options: { readonly wait?: boolean } = {}): boolean {
         const run = this.#run
         const call = run?.call
         if (!run || !call?.own || call.own.settled || call.handedOver || run.controller.signal.aborted) return false
         call.handedOver = true
         run.call = undefined
         run.carried = true
-        run.handoverTimer = setTimeout(() => {
-            run.handoverTimer = undefined
-            // Nobody took the turn over: agy is told to stop it (nothing to do if it ended by itself).
-            if (run.carried) this.#cancelRun(run, run.cancelGrace)
-        }, this.#handoverGrace)
-        run.handoverTimer.unref?.()
+        run.awaited = options.wait === true
+        if (!options.wait) {
+            run.handoverTimer = setTimeout(() => {
+                run.handoverTimer = undefined
+                if (!run.carried) return
+                // Nobody took the turn over: agy is told to stop it, or, if it ended by itself, its text is delivered.
+                if (this.busy) this.#cancelRun(run, run.cancelGrace)
+                else this.#deliverCarried(run)
+            }, this.#handoverGrace)
+            run.handoverTimer.unref?.()
+        }
         call.handOver?.()
         return true
     }
@@ -436,17 +481,31 @@ export class AgySession {
         return run.controller.signal.aborted
     }
 
+    /**
+     * For a carried turn that agy has ended: no `prompt()` is expected to take it over any more. With `deliver` its text
+     * becomes a late reply; otherwise the text is only shown if a `prompt()` comes after all.
+     */
+    releaseCarried(options: { readonly deliver: boolean }): void {
+        const run = this.#run
+        if (!run?.carried || this.busy || run.controller.signal.aborted) return
+        clearTimeout(run.handoverTimer)
+        run.handoverTimer = undefined
+        run.awaited = false
+        if (options.deliver) this.#deliverCarried(run)
+    }
+
     async close(): Promise<void> {
         this.cancel()
-        if (this.#run?.handoverTimer) clearTimeout(this.#run.handoverTimer)
+        if (this.awaited) this.releaseCarried({ deliver: true })
+        clearTimeout(this.#run?.handoverTimer)
         this.#deliverLateReply()
+        this.tools?.close()
         await this.process.stop(this.#stopTimings)
     }
 
     #startRun(): Run {
-        const run: Run = { controller: new AbortController(), carried: false, buffer: [], sent: [], cancelGrace: 10_000, kills: [], inactive: false }
+        const run: Run = { controller: new AbortController(), carried: false, awaited: false, buffer: [], sent: [], cancelGrace: 10_000, kills: [], inactive: false }
         this.#run = run
-        this.#openTools.clear()
         return run
     }
 
@@ -491,8 +550,20 @@ export class AgySession {
         if (text) this.#onLateReply?.(text)
     }
 
+    /** Ends a carried turn that nobody takes over, and passes on the text of it that no message has shown. */
+    #deliverCarried(run: Run): void {
+        this.#endRun(run)
+        for (const update of run.buffer.splice(0)) {
+            // As in a message, a tool call ends the text before it.
+            if (update.sessionUpdate === "tool_call" && this.#late) this.#late += "\n\n"
+            this.#receiveLate(update)
+        }
+        this.#deliverLateReply()
+    }
+
     #endRun(run: Run): void {
         if (this.#run === run) this.#run = undefined
+        this.tools?.fail("The turn ended before OpenCode ran this call.")
         if (run.handoverTimer) clearTimeout(run.handoverTimer)
         run.handoverTimer = undefined
     }
@@ -511,6 +582,7 @@ export class AgySession {
         if (run.handoverTimer) clearTimeout(run.handoverTimer)
         run.handoverTimer = undefined
         this.process.connection.notify("session/cancel", { sessionId: this.id })
+        this.tools?.fail("The turn was cancelled.")
         if (cancelGrace === undefined || waiting.size === 0) return
         // The timer belongs to the requests that were unanswered now: requests sent later do not keep it armed.
         const timer = setTimeout(() => void this.process.stop(this.#stopTimings), cancelGrace)

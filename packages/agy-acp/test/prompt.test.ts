@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { buildHandoff, buildSystemAppend, instructionsFromSystem, lateReplyMessage, readTurnInput, titleFrom } from "../src/prompt.ts"
+import { buildHandoff, buildSystemAppend, instructionsFromSystem, lateReplyMessage, readTurnInput, titleFrom, toToolOutput } from "../src/prompt.ts"
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
 const assistant = (text: string) => ({
@@ -53,6 +53,19 @@ test("readTurnInput lifts a compaction checkpoint out of the new input", () => {
     assert.equal(input.checkpoint, "summary here")
 })
 
+test("a user's message that only looks like one of the markers is sent like any other", () => {
+    for (const text of [
+        "<agy_late_reply>\nhello\n</agy_late_reply>",
+        lateReplyMessage("hello").replace("hello", "changed"),
+        "<conversation-checkpoint> is a tag in your prompt; what is it for?",
+    ]) {
+        const input = readTurnInput([user(text)])
+        assert.deepEqual([input.blocks, input.lateReplies, input.checkpoint], [[{ type: "text", text }], [], undefined], text)
+    }
+    const both = readTurnInput([user("<conversation-checkpoint>summary</conversation-checkpoint>\n\ngo on")])
+    assert.deepEqual([both.checkpoint, both.blocks], ["summary", [{ type: "text", text: "go on" }]])
+})
+
 test("readTurnInput forwards images and text files, and notes other attachments", () => {
     const input = readTurnInput([
         {
@@ -102,8 +115,38 @@ test("instructionsFromSystem keeps AGENTS.md instructions and drops OpenCode-onl
             },
         },
     ]
-    assert.equal(instructionsFromSystem(system), "Instructions from: AGENTS.md\nUse pnpm.\n\nplugin note")
-    assert.equal(instructionsFromSystem([{ text: "x" }]), undefined)
+    assert.deepEqual(instructionsFromSystem(system), {
+        project: "Instructions from: AGENTS.md\nUse pnpm.\n\nplugin note",
+        // OpenCode's text about tools is kept apart: agy gets it only with the tool.
+        tools: { execute: "use execute", skill: "skills" },
+    })
+    assert.deepEqual(instructionsFromSystem([{ text: "x" }]), { tools: {} })
+})
+
+test("buildSystemAppend names the OpenCode tools agy was given, with OpenCode's text about those only", () => {
+    const toolGuidance = { execute: "THE CATALOG", skill: "THE SKILLS" }
+    const text = buildSystemAppend({ agentPrompt: "ROLE", tools: ["execute", "subagent"], toolGuidance }, 10_000)!
+    assert.match(text, /MCP server whose name starts with `opencode_`: execute, subagent\./)
+    assert.match(text, /<background-result>/)
+    assert.match(text, /ROLE[\s\S]*<opencode_tool_guidance tool="execute">\nTHE CATALOG\n/)
+    assert.doesNotMatch(text, /THE SKILLS|SKILL\.md/)
+    // Without a role or instructions agy still has to know about the tools.
+    assert.match(buildSystemAppend({ tools: ["skill"], toolGuidance }, 10_000)!, /THE SKILLS/)
+    assert.match(buildSystemAppend({ agentPrompt: "ROLE", toolGuidance }, 10_000)!, /not available to you\. Instead of loading a skill/)
+})
+
+test("toToolOutput turns every kind of tool result into MCP content", () => {
+    const text = (value: string) => [{ type: "text", text: value }]
+    assert.deepEqual(toToolOutput({ type: "text", value: "a" }), { content: text("a"), isError: false })
+    assert.deepEqual(toToolOutput({ type: "json", value: { a: 1 } }), { content: text('{"a":1}'), isError: false })
+    assert.deepEqual(toToolOutput({ type: "error-text", value: "bad" }), { content: text("bad"), isError: true })
+    assert.deepEqual(toToolOutput({ type: "execution-denied" }), { content: text("The call was not permitted."), isError: true })
+    const parts = [{ type: "text", text: "a" }, { type: "image-data", data: "QUJD", mediaType: "image/png" }, { type: "file-data", data: "QUJD", mediaType: "audio/wav" }]
+    assert.deepEqual(toToolOutput({ type: "content", value: parts }).content, [
+        ...text("a"),
+        { type: "image", data: "QUJD", mimeType: "image/png" },
+        ...text("[A audio/wav result was not forwarded: agy-acp passes text and images only.]"),
+    ])
 })
 
 test("buildSystemAppend wraps the agent role and instructions, appending only", () => {

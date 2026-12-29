@@ -37,6 +37,13 @@ test("extra args pass through, but never ones that take permissions away from Op
     assert.throws(() => readOptions({ args: ["--login"] }, {}), /must not contain/)
 })
 
+test("agy gets OpenCode's delegation, Code Mode, question and skill tools by default; the list can be changed or emptied", () => {
+    assert.deepEqual(readOptions({}, {}).openCodeTools, ["subagent", "execute", "question", "skill"])
+    assert.deepEqual(readOptions({ openCodeTools: ["subagent"] }, {}).openCodeTools, ["subagent"])
+    assert.deepEqual(readOptions({ openCodeTools: [] }, {}).openCodeTools, [])
+    assert.throws(() => readOptions({ openCodeTools: "subagent" }, {}), /openCodeTools/)
+})
+
 test("compactAt defaults to 400K and takes token counts as numbers or K/M strings", () => {
     assert.equal(readOptions(undefined, {}).compactAt, 400_000)
     assert.equal(readOptions({ compactAt: "400K" }, {}).compactAt, 400_000)
@@ -50,7 +57,7 @@ test("compactAt defaults to 400K and takes token counts as numbers or K/M string
 })
 
 test("compactAt rejects negatives, malformed strings and values at or above the 512K window", () => {
-    for (const value of [-1, "-1", 512_000, "512K", "0.6M", 1e9, Number.NaN, Infinity, "abc", "400 KB", "4 00K", "1.5G", "", "K", true, null, [400]]) {
+    for (const value of [-1, "-1", 512_000, 511_999.6, "512K", "0.6M", 1e9, Number.NaN, Infinity, "abc", "400 KB", "4 00K", "1.5G", "", "K", true, null, [400]]) {
         assert.throws(() => readOptions({ compactAt: value }, {}), /option "compactAt" must be a token count below 512000/, String(value))
     }
 })

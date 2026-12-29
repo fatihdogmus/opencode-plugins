@@ -6,9 +6,15 @@ interface Entry {
     session?: AgySession
     /** The ACP session ID, kept after the process stops so the next turn can resume it. */
     acpId?: string
+    /** True until agy was sent a prompt in this conversation: it knows nothing of the OpenCode session yet. */
+    empty: boolean
     idle?: NodeJS.Timeout
     /** The tail of this session's turn queue. */
     queue: Promise<void>
+    /** Aborted, with the reason, once the entry is not used any more; also stops an agy that is still starting. */
+    readonly gone: AbortController
+    /** Settles, never rejects, when the agy session being opened is open or has failed. */
+    opening?: Promise<unknown>
     /**
      * The agy conversation's context occupancy: the last `usage_update.used` of a normal turn. Unknown for a new
      * conversation and after a compaction. Kept across an idle stop and `session/resume`, since agy keeps the context.
@@ -18,8 +24,10 @@ interface Entry {
 
 export interface Lease {
     readonly session: AgySession
-    /** True when agy has no earlier conversation for this OpenCode session (new or replaced, not resumed). */
+    /** True when agy was told nothing of this OpenCode session yet (a new or replaced conversation, not a resumed one). */
     readonly fresh: boolean
+    /** Records that agy was sent a prompt; until then every lease is `fresh`. */
+    readonly prompted: () => void
     /** The last known context occupancy of this agy conversation, in tokens; `undefined` when unknown. */
     readonly contextUsed: () => number | undefined
     /** Records the occupancy a normal turn reported, or `undefined` once it is unknown (after a compaction). */
@@ -30,8 +38,10 @@ export interface Lease {
     readonly release: () => void
 }
 
-/** Opens an agy session, resuming `resumeId` when given and possible. */
-export type Opener = (resumeId: string | undefined) => Promise<AgySession>
+/** Opens an agy session, resuming `resumeId` when given and possible; gives up when `signal` is aborted. */
+export type Opener = (resumeId: string | undefined, signal: AbortSignal) => Promise<AgySession>
+
+const shuttingDown = () => new Error("agy-acp is shutting down")
 
 export class SessionManager {
     readonly #entries = new Map<string, Entry>()
@@ -44,8 +54,9 @@ export class SessionManager {
 
     /** Waits for earlier turns of the session, then returns its live agy session, opening one if needed. */
     async acquire(sessionID: string, open: Opener): Promise<Lease> {
-        if (this.#closed) throw new Error("agy-acp is shutting down")
+        if (this.#closed) throw shuttingDown()
         const entry = this.#entry(sessionID)
+        const gone = entry.gone.signal
         let unlock!: () => void
         const turn = new Promise<void>((resolve) => (unlock = resolve))
         const previous = entry.queue
@@ -64,15 +75,22 @@ export class SessionManager {
                 void this.#recycle(entry).finally(unlock)
                 return
             }
-            this.#scheduleIdle(sessionID, entry)
+            this.#scheduleIdle(entry)
             unlock()
         }
-        const occupancy = {
+        const lease = (session: AgySession): Lease => ({
+            session,
+            fresh: entry.empty,
+            prompted: () => {
+                entry.empty = false
+            },
             contextUsed: () => entry.contextUsed,
-            setContextUsed: (tokens: number | undefined) => {
+            setContextUsed: (tokens) => {
                 entry.contextUsed = tokens
             },
-        }
+            retire,
+            release,
+        })
         const retire = async (options: { readonly fresh?: boolean } = {}) => {
             const session = entry.session
             entry.session = undefined
@@ -83,25 +101,34 @@ export class SessionManager {
             await session?.close().catch(() => undefined)
         }
         try {
-            if (entry.session?.alive) return { session: entry.session, fresh: false, retire, release, ...occupancy }
+            // The plugin was unloaded or the session deleted while this turn waited.
+            gone.throwIfAborted()
+            if (entry.session?.alive) return lease(entry.session)
             if (entry.session) {
                 // Died since the last turn (crash or idle stop): make sure it is gone.
                 await entry.session.close().catch(() => undefined)
                 entry.session = undefined
             }
-            const session = await open(entry.acpId)
-            if (this.#closed) {
-                await session.close()
-                throw new Error("agy-acp is shutting down")
-            }
+            // Nothing is lost with an empty conversation, and a new one gets the current instructions.
+            const opening = open(entry.empty ? undefined : entry.acpId, gone).then(async (session) => {
+                if (gone.aborted) await session.close()
+                return session
+            })
+            entry.opening = opening.catch(() => undefined)
+            const session = await opening
+            gone.throwIfAborted()
             entry.session = session
             entry.acpId = session.id
-            // A new conversation (not a resumed one) starts with an unknown occupancy.
-            if (!session.resumed) entry.contextUsed = undefined
-            return { session, fresh: !session.resumed, retire, release, ...occupancy }
+            if (!session.resumed) {
+                entry.empty = true
+                // A new conversation starts with an unknown occupancy.
+                entry.contextUsed = undefined
+            }
+            return lease(session)
         } catch (error) {
             release()
-            throw error
+            // An agy that was stopped while it started fails with an error of its own.
+            throw gone.aborted ? gone.reason : error
         }
     }
 
@@ -117,26 +144,26 @@ export class SessionManager {
         if (entry?.session?.interrupted) entry.queue = entry.queue.then(() => this.#recycle(entry))
     }
 
-    /** Forgets an OpenCode session and stops its process. */
+    /** Forgets an OpenCode session and stops its process, also one that is still starting. */
     async forget(sessionID: string): Promise<void> {
         const entry = this.#entries.get(sessionID)
         if (!entry) return
         this.#entries.delete(sessionID)
-        if (entry.idle) clearTimeout(entry.idle)
-        await entry.session?.close()
+        await this.#stop(entry, new Error("The OpenCode session was deleted"))
     }
 
-    /** Stops every process; used on plugin unload. */
+    /** Stops every process, also those that are still starting; used on plugin unload. */
     async closeAll(): Promise<void> {
         this.#closed = true
         const entries = [...this.#entries.values()]
         this.#entries.clear()
-        await Promise.all(
-            entries.map(async (entry) => {
-                if (entry.idle) clearTimeout(entry.idle)
-                await entry.session?.close().catch(() => undefined)
-            }),
-        )
+        await Promise.all(entries.map((entry) => this.#stop(entry, shuttingDown())))
+    }
+
+    async #stop(entry: Entry, reason: Error): Promise<void> {
+        entry.gone.abort(reason)
+        if (entry.idle) clearTimeout(entry.idle)
+        await Promise.all([entry.session?.close().catch(() => undefined), entry.opening])
     }
 
     /**
@@ -154,19 +181,21 @@ export class SessionManager {
     #entry(sessionID: string): Entry {
         let entry = this.#entries.get(sessionID)
         if (!entry) {
-            entry = { queue: Promise.resolve() }
+            entry = { empty: true, queue: Promise.resolve(), gone: new AbortController() }
             this.#entries.set(sessionID, entry)
         }
         return entry
     }
 
-    #scheduleIdle(sessionID: string, entry: Entry): void {
-        if (this.#closed || this.#idleTimeout <= 0 || this.#entries.get(sessionID) !== entry) return
+    #scheduleIdle(entry: Entry): void {
+        if (this.#idleTimeout <= 0 || entry.gone.signal.aborted) return
         if (entry.idle) clearTimeout(entry.idle)
         entry.idle = setTimeout(() => {
             entry.idle = undefined
             const session = entry.session
-            if (!session || session.busy) return
+            if (!session) return
+            // A turn left running, or waiting for the result of an OpenCode tool: look again later.
+            if (session.alive && (session.busy || session.awaited)) return this.#scheduleIdle(entry)
             // Keep `acpId`: the next turn resumes the conversation in a new process.
             entry.session = undefined
             void session.close()

@@ -4,10 +4,11 @@ import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Stream
 import { AgyInactiveError, AgySession } from "./agy-session.ts"
 import { resolveEffort, type CatalogModel, PROVIDER_ID } from "./catalog.ts"
 import { readClientFile } from "./client-files.ts"
-import { permissionChecks, selectOption, type PathContext, type PermissionOutcome, type PermissionRequest } from "./permission.ts"
-import { buildHandoff, lateReplyMessage, readTurnInput, type ContentBlock, type PromptMessage } from "./prompt.ts"
+import { isBridgeCall, permissionChecks, selectOption, type PathContext, type PermissionOutcome, type PermissionRequest } from "./permission.ts"
+import { buildHandoff, lateReplyMessage, readTurnInput, resultBlocks, type ContentBlock, type PromptMessage } from "./prompt.ts"
 import type { SessionManager } from "./session-manager.ts"
 import type { SteerWatch } from "./steer.ts"
+import type { BridgedCall, BridgedTool, ToolServer } from "./tool-bridge.ts"
 import { sumUsage, TurnTranslator, type PromptResponse } from "./turn.ts"
 import { AgyTurnError, watchOutcome } from "./turn-outcome.ts"
 import type { AgyLaunch, StopTimings } from "./agy-process.ts"
@@ -27,8 +28,15 @@ export interface SessionContext {
     readonly cwd: string
     readonly additionalDirectories: readonly string[]
     readonly systemAppend?: string
+    /** The `systemAppend` for an agy that gets OpenCode's tools. */
+    readonly systemAppendWithTools?: string
     readonly paths: PathContext
 }
+
+/** Calls agy makes together arrive one by one: how long to wait for another one before OpenCode runs them, in ms. */
+const CALL_BATCH = 250
+/** How long agy's own running tool calls may delay OpenCode's, in ms, so their results are in the same message. */
+const CALL_SETTLE = 2_000
 
 export interface PermissionAssert {
     (input: { sessionID: string; agent?: string; action: string; resources: string[]; metadata: Record<string, unknown> }): Promise<void>
@@ -71,7 +79,12 @@ export interface ModelDependencies {
     readonly running?: Map<string, RunningTurn>
     /** The catalog entry for a base model ID, if agy lists it. */
     readonly model: (id: string) => CatalogModel | undefined
-    readonly resolveContext: (sessionID: string, agent: string | undefined) => Promise<SessionContext>
+    /** Serves OpenCode's own tools to agy; without it agy has only its own. */
+    readonly toolServer?: ToolServer
+    /** The OpenCode tools agy gets, of those OpenCode offers the agent. */
+    readonly openCodeTools?: readonly string[]
+    /** `tools`: the names of the OpenCode tools the session gets. */
+    readonly resolveContext: (sessionID: string, agent: string | undefined, tools: readonly string[]) => Promise<SessionContext>
     readonly assert: PermissionAssert
     /** Called with each `session/new` response (it lists agy's models). */
     readonly onSessionOpened?: (session: AgySession) => void
@@ -121,6 +134,8 @@ export async function decidePermission(
         trace?: ModelDependencies["trace"]
     },
 ): Promise<PermissionOutcome> {
+    // OpenCode checks its own tools when it runs them.
+    if (isBridgeCall(request.toolCall)) return selectOption(request.options, true)
     const checks = permissionChecks(request, input.paths)
     const outcome = await check(request, signal, input, checks)
     input.trace?.("permission", {
@@ -243,7 +258,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
         }
         const agent = header(headers, HEADERS.agent)
         const input = readTurnInput(options.prompt as unknown as readonly PromptMessage[])
-        if (input.blocks.length === 0 && input.lateReplies.length > 0) {
+        if (input.blocks.length === 0 && input.toolResults.length === 0 && input.lateReplies.length > 0) {
             // agy already said this, after its turn had ended: show it as the reply, without an agy turn.
             const translator = new TurnTranslator()
             const text = input.lateReplies.join("\n\n")
@@ -260,7 +275,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             })
             return { stream }
         }
-        if (input.blocks.length === 0) {
+        if (input.blocks.length === 0 && input.toolResults.length === 0) {
             throw new Error("agy-acp runs a turn only for new user input, and this request has none")
         }
         const catalogModel = deps.model(modelId)
@@ -282,10 +297,25 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             if (deps.running?.get(sessionID) === running) deps.running.delete(sessionID)
         }
 
+        // Only what OpenCode offers this agent: its permission rules have already removed the rest.
+        const offered: BridgedTool[] = (options.tools ?? []).flatMap((tool) =>
+            tool.type === "function" && deps.openCodeTools?.includes(tool.name)
+                ? [{ name: tool.name, ...(tool.description ? { description: tool.description } : {}), inputSchema: tool.inputSchema }]
+                : [],
+        )
+
         let context: SessionContext | undefined
-        const acquired = deps.manager.acquire(sessionID, async (resumeId) => {
-            context ??= await deps.resolveContext(sessionID, agent)
+        const acquired = deps.manager.acquire(sessionID, async (resumeId, signal) => {
+            const tools = deps.toolServer ? offered.map((tool) => tool.name) : []
+            context ??= await abortable(deps.resolveContext(sessionID, agent, tools), signal)
             const resolved = context
+            const bridge =
+                offered.length > 0
+                    ? await deps.toolServer?.open(offered).catch((error: unknown) => {
+                          deps.log?.("could not start the server for OpenCode's tools; agy gets none of them", error)
+                          return undefined
+                      })
+                    : undefined
             const session = await AgySession.open({
                 launch: {
                     ...deps.launch,
@@ -294,9 +324,11 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                     env: { ...(deps.launch.env ?? process.env), OPENCODE_SESSION_ID: sessionID },
                 },
                 clientVersion: deps.clientVersion,
+                signal,
                 cwd: resolved.cwd,
                 additionalDirectories: resolved.additionalDirectories,
                 ...(resolved.systemAppend ? { systemAppend: resolved.systemAppend } : {}),
+                ...(bridge ? { tools: { bridge, ...(resolved.systemAppendWithTools ? { systemAppend: resolved.systemAppendWithTools } : {}) } } : {}),
                 ...(resumeId ? { resumeId } : {}),
                 permission: (request, signal) =>
                     decidePermission(request, signal, {
@@ -330,7 +362,8 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                 pid: session.process.pid,
                 cwd: resolved.cwd,
                 additionalDirectories: resolved.additionalDirectories,
-                systemAppend: resolved.systemAppend,
+                systemAppend: session.tools ? resolved.systemAppendWithTools : resolved.systemAppend,
+                tools: session.tools?.tools.map((tool) => tool.name) ?? [],
             })
             if (!session.resumed) deps.onSessionOpened?.(session)
             return session
@@ -340,7 +373,10 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             throw error
         })
         const { session, fresh } = lease
-        let blocks: ContentBlock[] = input.blocks
+        const bridge = session.tools
+        if (bridge) bridge.tools = offered
+        /** What only an agy session without a prompt so far has to be told, before the new input. */
+        const catchUp: ContentBlock[] = []
         // A message sent to the session while this turn runs: once it has waited a moment, the turn is handed over.
         let handOver = () => {}
         const steer = deps.steers?.watch(sessionID, () => handOver())
@@ -350,10 +386,10 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             await session.configure("model", catalogModel?.id ?? modelId, { resend: !session.carrying })
             if (effort) await session.configure("thought_level", effort)
             if (fresh) {
-                // A new agy session does not know what the old one said last.
-                blocks = [...input.lateReplies.map((text) => ({ type: "text" as const, text: lateReplyMessage(text) })), ...blocks]
                 const handoff = buildHandoff(input.history, input.checkpoint, deps.handoffLimit)
-                if (handoff) blocks = [{ type: "text", text: handoff }, ...blocks]
+                if (handoff) catchUp.push({ type: "text", text: handoff })
+                // A new agy session does not know what the old one said last.
+                catchUp.push(...input.lateReplies.map((text) => ({ type: "text" as const, text: lateReplyMessage(text) })))
             }
         } catch (error) {
             steer?.stop()
@@ -362,7 +398,7 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
             throw error
         }
 
-        const translator = new TurnTranslator({ showTools: deps.showTools, nativeTools: deps.nativeTools ?? true, sessionId: session.id })
+        const translator = new TurnTranslator({ showTools: deps.showTools, nativeTools: deps.nativeTools ?? true, sessionId: session.id, carried: session.carriedTools })
         let consumerGone = false
         // Set once the user's own prompt was sent: never during `/compact`, which is not the user's turn.
         let promptSent = false
@@ -382,8 +418,30 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                 // where the message can end cleanly: a tool part left open would be reported as not finished. Waiting for
                 // that loses nothing, since agy reads the message at its next model call, not during the current one.
                 handOver = () => {
+                    if (bridge?.queued) return // The message ends for the call, and OpenCode delivers the waiting one after it.
                     if (steer?.due && promptSent && translator.canHandOver && !turn.signal.aborted) session.detach()
                 }
+                // Ends this message with the calls agy made to OpenCode's tools. OpenCode runs them and sends the results
+                // with the next model call, which goes on with the agy turn.
+                let calls: BridgedCall[] | undefined
+                let firstCall = 0
+                let lastCall = 0
+                let callTimer: NodeJS.Timeout | undefined
+                const runCalls = () => {
+                    clearTimeout(callTimer)
+                    if (!bridge?.queued || !promptSent || calls || turn.signal.aborted) return
+                    const now = Date.now()
+                    const settling = !translator.quiet && now < firstCall + CALL_SETTLE
+                    const wait = Math.max(lastCall + CALL_BATCH - now, settling ? 50 : 0)
+                    if (wait > 0) callTimer = setTimeout(runCalls, wait)
+                    else if (session.detach({ wait: true })) calls = bridge.take()
+                }
+                const onCall = () => {
+                    lastCall = Date.now()
+                    firstCall ||= lastCall
+                    runCalls()
+                }
+                if (bridge) bridge.onCall = onCall
                 const run = async (): Promise<PromptResponse> => {
                     // Text agy sent since its last turn comes first: delivered together with this message, or not yet.
                     const late = [...input.lateReplies, session.takeLateReply()].filter((text) => text.length > 0).join("\n\n")
@@ -407,8 +465,12 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                         session.cancelCarried(deps.cancelGrace)
                         return { stopReason: "cancelled", usage: compactUsage }
                     }
+                    // agy waits for these results; the others, which took too long or outlived an agy process, become part
+                    // of the message. Decided here, with nothing awaited before the answers below, since a wait can end.
+                    const answers = input.toolResults.filter((result) => session.carrying && bridge?.waits(result.id))
+                    const missed = input.toolResults.filter((result) => !answers.includes(result))
                     const sending = session.prompt(
-                        blocks,
+                        [...catchUp, ...missed.flatMap(resultBlocks), ...input.blocks],
                         (update) => {
                             emit(translator.update(update))
                             handOver()
@@ -417,6 +479,11 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                         deps.cancelGrace,
                     )
                     promptSent = true
+                    lease.prompted()
+                    // After the prompt, so agy reads a message that came with the results together with them.
+                    for (const { id, output } of answers) bridge?.answer(id, output)
+                    // A call that came while no message followed the turn.
+                    if (bridge?.queued) onCall()
                     handOver()
                     const response = await sending.catch(async (error: unknown): Promise<PromptResponse> => {
                         // agy can finish its reply and never answer the prompt.
@@ -432,6 +499,12 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                 run()
                     .then(
                         (response) => {
+                            if (calls) {
+                                deps.trace?.("turn.calls", { sessionID, acpSessionId: session.id, calls: calls.map(({ id, name }) => ({ id, name })) })
+                                emit(translator.finishWithCalls(calls))
+                                end()
+                                return
+                            }
                             if (response.stopReason === "handover") deps.trace?.("turn.handover", { sessionID, acpSessionId: session.id })
                             deps.trace?.("turn.end", {
                                 sessionID,
@@ -456,6 +529,8 @@ export function createLanguageModel(modelId: string, deps: ModelDependencies): L
                         },
                     )
                     .finally(() => {
+                        clearTimeout(callTimer)
+                        if (bridge?.onCall === onCall) bridge.onCall = undefined
                         steer?.stop()
                         finished()
                         lease.release()

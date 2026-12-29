@@ -1,6 +1,8 @@
 // Translates agy's `session/update` notifications for one turn into AI SDK stream parts.
 import type { LanguageModelV3StreamPart, LanguageModelV3Usage, LanguageModelV3FinishReason } from "@ai-sdk/provider"
-import { commandOutput, displayCall, outputText } from "./tool-display.ts"
+import { isBridgeCall } from "./permission.ts"
+import { BRIDGE_PREFIX, type BridgedCall } from "./tool-bridge.ts"
+import { commandOutput, displayCall, outputText, type DisplayCall } from "./tool-display.ts"
 
 export type StreamPart = LanguageModelV3StreamPart
 
@@ -42,9 +44,20 @@ const FINISH: Readonly<Record<string, LanguageModelV3FinishReason["unified"]>> =
 }
 
 interface ToolState {
-    readonly name: string
+    readonly call: DisplayCall
     readonly command: boolean
     settled: boolean
+}
+
+/**
+ * What the messages of one agy session share: a tool call can outlast the message it began in, and agy's last update of
+ * it need not say again which tool it is.
+ */
+export class CarriedTools {
+    /** The calls that were still running when their message ended. */
+    readonly running = new Map<string, Pick<ToolState, "call" | "command">>()
+    /** agy's steps of calls to OpenCode's tools; not shown. */
+    readonly bridged = new Set<string>()
 }
 
 function count(usage: Record<string, unknown> | undefined, key: string): number | undefined {
@@ -127,7 +140,18 @@ function describeToolContent(content: unknown): string {
         .join("\n\n")
 }
 
+/** Where agy keeps the schemas of an MCP server's tools; it reads one before its first call. */
+const BRIDGE_SCHEMA = new RegExp(`[\\\\/]mcp[\\\\/]${BRIDGE_PREFIX}[0-9a-f]{8}[\\\\/][^\\\\/]+\\.json$`)
+
+/** agy's side of a call to an OpenCode tool, which OpenCode shows itself. */
+function isBridgeStep(update: SessionUpdate): boolean {
+    if (isBridgeCall(update)) return true
+    const path = update.name === "read_file" || update.name === "view_file" ? (update.rawInput as { Path?: unknown } | undefined)?.Path : undefined
+    return typeof path === "string" && BRIDGE_SCHEMA.test(path)
+}
+
 export class TurnTranslator {
+    readonly #carried: CarriedTools
     readonly #tools = new Map<string, ToolState>()
     #open: { kind: "text" | "reasoning"; id: string } | undefined
     #blocks = 0
@@ -138,8 +162,9 @@ export class TurnTranslator {
     readonly #nativeTools: boolean
     readonly #sessionId: string | undefined
 
-    constructor(options: { showTools?: boolean; nativeTools?: boolean; sessionId?: string } = {}) {
+    constructor(options: { showTools?: boolean; nativeTools?: boolean; sessionId?: string; carried?: CarriedTools } = {}) {
         this.#sessionId = options.sessionId
+        this.#carried = options.carried ?? new CarriedTools()
         this.#showTools = options.showTools ?? true
         this.#nativeTools = options.nativeTools ?? true
     }
@@ -172,8 +197,9 @@ export class TurnTranslator {
             case "tool_call":
             case "tool_call_update":
                 if (isChildToolCall(update.toolCallId, this.#sessionId)) return []
+                if (update.toolCallId && isBridgeStep(update)) this.#carried.bridged.add(update.toolCallId)
                 // A tool call ends the text before it, also when it is not shown.
-                return this.#showTools ? this.#tool(update) : this.#close()
+                return this.#showTools && !this.#carried.bridged.has(update.toolCallId ?? "") ? this.#tool(update) : this.#close()
             case "notice":
                 return this.#notice(update)
             case "usage_update":
@@ -193,7 +219,7 @@ export class TurnTranslator {
             parts.push({
                 type: "tool-result",
                 toolCallId,
-                toolName: tool.name,
+                toolName: tool.call.name,
                 result: `Not finished: the turn ended (${stopReason}).`,
                 isError: true,
                 dynamic: true,
@@ -204,6 +230,31 @@ export class TurnTranslator {
             finishReason: { unified: FINISH[stopReason] ?? "other", raw: stopReason },
             usage: toUsage(response.usage),
         })
+        return parts
+    }
+
+    /**
+     * Ends the message with calls of OpenCode tools: OpenCode runs them and starts the next message with their results,
+     * while agy goes on with the turn. An agy command that still runs gets a result here, since OpenCode takes a call
+     * without one for a failure; its own result shows in a later message.
+     */
+    finishWithCalls(calls: readonly BridgedCall[]): StreamPart[] {
+        const parts = this.#close()
+        for (const [toolCallId, tool] of this.#tools) {
+            if (tool.settled) continue
+            tool.settled = true
+            this.#carried.running.set(toolCallId, { call: tool.call, command: tool.command })
+            parts.push({
+                type: "tool-result",
+                toolCallId,
+                toolName: tool.call.name,
+                result: { type: "text", value: "Still running; the result follows below once it is there." },
+                isError: false,
+                dynamic: true,
+            } as StreamPart)
+        }
+        for (const { id, name, input } of calls) parts.push({ type: "tool-call", toolCallId: id, toolName: name, input })
+        parts.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: toUsage(undefined) })
         return parts
     }
 
@@ -252,8 +303,11 @@ export class TurnTranslator {
         const parts: StreamPart[] = []
         let tool = this.#tools.get(id)
         if (!tool) {
-            const call = displayCall(update.name ?? update.kind ?? "tool", update.title, update.rawInput, this.#nativeTools)
-            tool = { name: call.name, command: update.name === "run_command" || update.kind === "execute", settled: false }
+            const { call, command } = this.#carried.running.get(id) ?? {
+                call: displayCall(update.name ?? update.kind ?? "tool", update.title, update.rawInput, this.#nativeTools),
+                command: update.name === "run_command" || update.kind === "execute",
+            }
+            tool = { call, command, settled: false }
             this.#tools.set(id, tool)
             this.#visible = true
             parts.push(...this.#close(), {
@@ -267,15 +321,16 @@ export class TurnTranslator {
         }
         if (!tool.settled && (update.status === "completed" || update.status === "failed")) {
             tool.settled = true
+            this.#carried.running.delete(id)
             const output = describeToolContent(update.content) || outputText(update.rawOutput)
             const isError = update.status === "failed" || (tool.command && failedExit(update.rawOutput))
             parts.push({
                 type: "tool-result",
                 toolCallId: id,
-                toolName: tool.name,
+                toolName: tool.call.name,
                 // OpenCode (since anomalyco/opencode#70408) JSON-encodes a successful result, even a string, unless it is
                 // already one of its typed results. A failure stays a plain string: typed as text, OpenCode would record it as a success.
-                result: isError ? output : { type: "text", value: tool.name === "shell" ? commandOutput(output) : output },
+                result: isError ? output : { type: "text", value: tool.call.name === "shell" ? commandOutput(output) : output },
                 isError,
                 dynamic: true,
             } as StreamPart)

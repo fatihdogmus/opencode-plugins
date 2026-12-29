@@ -38,8 +38,8 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
   `AGY_CLI_AUTO_COMPACT_OVERRIDE` (open bug
   [google-antigravity/antigravity-cli#1812](https://github.com/google-antigravity/antigravity-cli/issues/1812),
   reproduced through 1.5.28 with binary analysis; the 1.5.29 changelog does not mention it). No ACP config option sets
-  the threshold: `configOptions` are only `model`, `thought_level` and `mode`. The plugin declares 512,000 as the
-  context window.
+  the threshold: `configOptions` are only `model`, `thought_level` and `mode`. The plugin declares no
+  context window (`0`): see the usage notes under "OpenCode" below.
 - `compact` is in `available_commands_update`. A prompt that is the single text block `/compact` runs agy's compaction:
   one model call, stop reason `end_turn`, no message chunks, and one `usage_update` whose `used` is the compaction
   call's own total (10,589 in the probe, larger than the turn before). It does not reflect the shrunken context; the
@@ -167,9 +167,36 @@ What this plugin relies on, checked against the real binaries on 2026-12-11 with
   waiting steer message: with plugin 1.1.2, a message sent 2 s into a turn was delivered only after the whole turn.
 - With plugin 1.1.2, a message sent 1 s after the first prompt of a session, while agy was starting, waited 26 s for the
   turn's end. With the watch covering earlier messages it was delivered after the first command, at 13.6 s.
-- agy passes its environment on to `run_command`. `initialize` advertises `mcpCapabilities: { http: true }` (not tried).
+- agy passes its environment on to `run_command`. `initialize` advertises `mcpCapabilities: { http: true }` (see below).
 - `POST /api/session` with `parentID` makes a child like the `subagent` tool's: its result reaches the parent as a
   `<background-result>` message. A main session, an orchestrator and a worker, all on Neon, ran a whole delegation this
   way, with a question to the main session and a follow-up to the worker.
 - `run_command` waits about 10 s for a command and then leaves it in the background; its tool call stays `in_progress`.
 - `write_file` with `Append: true` adds to the file; `Overwrite: true` replaces it.
+
+### OpenCode's tools in agy (2026-12-29, agy 1.6.5, OpenCode 2.7.0, `agy/gemini-4-neon#low`)
+
+- An HTTP MCP server in `mcpServers` of `session/new` or `session/resume` (`{ type: "http", name, url, headers }`) is
+  connected before the session's first turn, and its headers are sent with every request. agy first sends
+  `server/discover`, which may fail with "Method not found", then `initialize` and `tools/list`.
+- A call arrives as the agy tool `call_mcp_tool` (`rawInput: { ServerName, ToolName, Arguments }`, kind `execute`) with a
+  permission request. Before the first call the model reads the tool's schema with `read_file` from
+  `~/.gemini/antigravity-cli/mcp/<server>/<tool>.json`.
+- That folder is shared by all sessions that use the server name, stays after agy exits, and is rewritten when a session
+  starts: a session without `subagent` deleted the `subagent.json` of the others.
+- agy gives up on a call after exactly 3 minutes (`timed out after 3m0s: context deadline exceeded`) and sends
+  `notifications/cancelled`. Neither a response stream with comments nor `notifications/progress` extends that.
+- OpenCode offers the model of an `aisdk:` provider its normal tools in `doStream`'s `tools` (`execute` included, although
+  `ctx.tool.list()` does not have it). A `tool-call` part without `providerExecuted` and finish reason `tool-calls` make
+  OpenCode run the tool; the next request ends with a `tool` message that has the result.
+- The instruction entries about these tools have the keys `core/codemode`, `core/mcp-guidance` and `core/skill-guidance`.
+- After a plugin reload OpenCode goes on calling the language model it cached from the disposed instance: with plugin
+  1.2.0 every later turn failed with "agy-acp is shutting down" until OpenCode was restarted. The model now passes its
+  calls to the instance that replaced it (`src/instances.ts`), checked with a reload between two turns of a session.
+- A `sleep 14` command that agy had left in the background when it called `execute` showed as "Still running" in the
+  message that ended with the call, and with its output, as the same `shell` call, in the next one.
+- End to end on a private server: a Code Mode call reached OpenCode's API. A main session asked a question, got the
+  answer after 206 s in the same conversation, and delegated to an orchestrator, which delegated to a worker; each
+  result came back as `<background-result>`, also from two subagents at once and after a follow-up. The worker, whose
+  rules deny `subagent`, was not offered it. A question that was interrupted ended the agy turn; the next message resumed
+  the conversation in a new process, which called `execute` and `skill`.

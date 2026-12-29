@@ -10,7 +10,9 @@ model: agy/gemini-4-neon#high
 ```
 
 agy keeps its own agent loop: it runs its own file, search and shell tools. OpenCode decides every permission agy asks
-for, using the rules of the session and agent that made the request.
+for, using the rules of the session and agent that made the request. For what only OpenCode can do (subagents, Code Mode,
+questions to you, skills), agy calls [OpenCode's own tools](#opencodes-tools-in-agy), so an `agy` model also works as the
+main session's model or as an orchestrator.
 
 ## Terms of service
 
@@ -22,8 +24,8 @@ never writes them) to tell failed turns from successful ones. Every turn you sen
 
 ## Requirements
 
-- OpenCode V2 (tested with 2.6.7).
-- The Antigravity CLI on `PATH` as `agy` (tested with 1.6.4), or set the `agyPath` option or `AGY_BIN`.
+- OpenCode V2 (tested with 2.7.0).
+- The Antigravity CLI on `PATH` as `agy` (tested with 1.6.5), or set the `agyPath` option or `AGY_BIN`.
 - agy signed in once: run `agy` in a terminal and sign in with Google, or `agy acp --login`. `agy models` must list
   models.
 
@@ -73,10 +75,8 @@ it names, and finish with a short report of what you changed and what you verifi
 
 When OpenCode starts the subagent, the plugin creates a new agy session for the child and appends the agent's prompt
 and OpenCode's instructions (AGENTS.md and configured instruction files) to agy's system prompt through agy's supported
-`_meta.antigravity.systemPrompt.append` channel. agy keeps its own identity prompt; the plugin only adds to it. OpenCode
-instructions that describe OpenCode's own tools (Code Mode, skills, MCP guidance) are left out, because agy does not
-have those tools. The text tells agy so, and to read a skill's `SKILL.md` file or run a command its instructions name
-where such a tool is missing.
+`_meta.antigravity.systemPrompt.append` channel. agy keeps its own identity prompt; the plugin only adds to it. OpenCode's
+own text about a tool (the Code Mode catalog, MCP guidance, the skill list) is included only if agy gets that tool.
 
 ### Work outside the session directory
 
@@ -91,11 +91,32 @@ extra workspace roots (ACP `additionalDirectories`):
 
 Only existing directories outside the session directory are added. Writes there still ask OpenCode.
 
+## OpenCode's tools in agy
+
+agy can call these tools of OpenCode, as far as OpenCode offers them to the session's agent:
+
+- `subagent` starts and continues OpenCode subagents, on any model;
+- `execute` runs Code Mode: worktrees, sessions, automations, your MCP servers and OpenCode's API;
+- `question` asks you something and waits for the answer;
+- `skill` loads a skill.
+
+There is nothing to set up. The plugin runs a small MCP server inside OpenCode, on a free port of `127.0.0.1`, and gives
+each agy session its address with a secret of its own. The server runs nothing itself: a call ends the current OpenCode
+message as a normal tool call, OpenCode runs the tool with the agent's permission rules and shows its usual card, and
+the result continues the same agy turn. An agent whose rules deny `subagent` does not get the tool.
+
+agy gives up on an MCP call after 3 minutes. If a tool takes longer, such as a question you answer later, agy is told
+shortly before that the call is still running, and gets the result as a message once it is there.
+
+`openCodeTools` changes the list; `[]` turns this off. File, search and shell tools are not worth adding, since agy
+has its own.
+
 ## How a turn runs
 
 - **One agy session per OpenCode session.** Each OpenCode session gets its own `agy acp` process and ACP session.
-  Follow-up turns send only the new user input. An idle process stops after `idleTimeout`; the next turn resumes the
-  same agy conversation with `session/resume`.
+  Follow-up turns send only the new user input. An idle process stops after `idleTimeout`, but not while an
+  OpenCode tool that agy called still runs; the next turn resumes the same agy conversation with `session/resume`.
+  Deleting the OpenCode session stops its process at once.
 - **Handoff.** If the agy session is gone (the process died, the resume failed, or OpenCode restarted), the next turn
   starts a new agy session, appends the instructions again, and sends a bounded plain-text transcript of the earlier
   user and assistant messages (`handoffLimit`; no tool calls, tool results or reasoning) before the new message.
@@ -145,7 +166,8 @@ Only existing directories outside the session directory are added. Writes there 
   a tool call, a background command or a permission question is still open. If agy's database shows a complete reply,
   the turn ends normally instead. agy gets 90 seconds for each startup request.
 - **Late replies.** Text agy sends when no turn is running appears as a message of its own in the session, without an agy
-  turn; a subagent's parent gets it like any other result.
+  turn; a subagent's parent gets it like any other result. So does the text of a turn that agy finished after its message
+  had ended early, if no other message continues it (after an interrupt, only the next message shows it).
 - **Cancellation.** Interrupting a turn in OpenCode sends ACP `session/cancel`. Once agy has ended the turn, or after 10
   seconds, its process is stopped, together with commands it left running; the next message resumes the conversation in
   a new process. Unloading the plugin stops every process: stdin is closed, then SIGTERM, then SIGKILL,
@@ -193,9 +215,10 @@ Pass options with the object form of the plugin entry:
 | `args` | `[]` | Extra flags for `agy acp`, such as `["--sandbox"]`. `--dangerously-skip-permissions` and `--login` are rejected. |
 | `idleTimeout` | `600000` | Milliseconds before an idle agy process stops; `0` keeps processes until the session or plugin goes away. |
 | `worktrees` | `true` | Add the project's OpenCode worktrees as agy workspace roots. |
-| `additionalDirectories` | `[]` | More workspace roots for every agy session. |
+| `additionalDirectories` | `[]` | More workspace roots for every agy session. A relative path starts at the session's directory. |
 | `handoffLimit` | `24000` | Longest handoff transcript, in characters. |
-| `appendLimit` | `60000` | Longest text appended to agy's system prompt, in characters. |
+| `appendLimit` | `120000` | Longest text appended to agy's system prompt, in characters. OpenCode's text about its tools comes last and is cut first. |
+| `openCodeTools` | `["subagent", "execute", "question", "skill"]` | The OpenCode tools agy can call; `[]` for none. See [OpenCode's tools in agy](#opencodes-tools-in-agy). |
 | `showTools` | `true` | Show agy's tool calls as tool parts. |
 | `nativeTools` | `true` | Show known agy tools as OpenCode's own tools (`read`, `edit`, `shell`, …); `false` keeps `agy_<tool>` with agy's arguments. |
 | `compactAt` | `400000` | Context occupancy in tokens at which agy's `/compact` runs before the next turn: a number or a string such as `"400K"` or `"0.4M"`, below 512,000. `0` turns it off. |
@@ -207,9 +230,10 @@ agy is started as `agy acp --disable-telemetry`.
 
 ## Limitations
 
-- agy has none of OpenCode's own tools (`subagent`, `skill`, `question`, Code Mode) or MCP servers. A main session or an
-  orchestrator on an `agy` model can start OpenCode subagents only through commands: `POST /api/session` with its own
-  `OPENCODE_SESSION_ID` as `parentID`, then `POST /api/session/<id>/prompt`. The child's result returns to it as usual.
+- The message that ends with a call of an OpenCode tool reports no usage; the one that ends the turn reports it. An agy
+  command that is still running at that point shows as "Still running", and again with its result in a later message.
+- An agy session keeps the tool list and the text about the tools it started with: a change of the agent's rules or of
+  the skills reaches it with the next new agy session. Calls to a tool the agent has lost are refused at once.
 - agy moves a command to the background after about 10 seconds and may write its reply before the command has finished,
   then again after it. Both are in the same message.
 - Reads inside agy's workspace roots do not ask for permission, so OpenCode `read` rules apply only to reads agy asks

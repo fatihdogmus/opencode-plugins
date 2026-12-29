@@ -28,6 +28,10 @@ export interface ClientSettings {
     /** Whether the client serves `fs/read_text_file`. */
     readonly readTextFile: boolean
     readonly startupTimeout: number
+    /** How a start that fails or is aborted stops the process. */
+    readonly stopTimings?: StopTimings | undefined
+    /** Stops the process while it is still starting. */
+    readonly signal?: AbortSignal | undefined
 }
 
 const DEFAULT_STOP: StopTimings = { graceful: 1500, terminate: 2000 }
@@ -37,6 +41,7 @@ export interface InitializeResult {
     readonly agentCapabilities?: {
         readonly sessionCapabilities?: Record<string, unknown>
         readonly loadSession?: boolean
+        readonly mcpCapabilities?: { readonly http?: boolean }
         readonly _meta?: { readonly antigravity?: { readonly systemPrompt?: { readonly append?: boolean } } }
         readonly [key: string]: unknown
     }
@@ -122,6 +127,9 @@ export class AgyProcess {
         })
         await spawned
         const agy = new AgyProcess(child, handlers, group)
+        const abort = () => void agy.stop(client.stopTimings)
+        client.signal?.addEventListener("abort", abort, { once: true })
+        if (client.signal?.aborted) abort()
         try {
             agy.initializeResult = await agy.connection.request<InitializeResult>(
                 "initialize",
@@ -139,8 +147,10 @@ export class AgyProcess {
                 client.startupTimeout,
             )
         } catch (error) {
-            await agy.stop()
+            await agy.stop(client.stopTimings)
             throw error
+        } finally {
+            client.signal?.removeEventListener("abort", abort)
         }
         return agy
     }

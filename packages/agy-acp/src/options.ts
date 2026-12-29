@@ -33,12 +33,15 @@ export interface AgyOptions {
     readonly inactivityTimeout: number
     /** The ACP sign-in method selected when agy starts; `false` leaves the choice to agy. */
     readonly authMethod: string | false
+    /** OpenCode's own tools that agy can call, as far as OpenCode offers them to the agent; empty turns this off. */
+    readonly openCodeTools: readonly string[]
 }
 
 const DEFAULTS = {
+    openCodeTools: ["subagent", "execute", "question", "skill"],
     idleTimeout: 10 * 60_000,
     handoffLimit: 24_000,
-    appendLimit: 60_000,
+    appendLimit: 120_000,
     compactAt: 400_000,
     inactivityTimeout: 15 * 60_000,
     authMethod: "oauth-personal",
@@ -66,8 +69,9 @@ export function parseCompactAt(value: unknown, fallback: number = DEFAULTS.compa
     } else {
         throw invalid()
     }
-    if (!Number.isFinite(tokens) || tokens < 0 || tokens >= CONTEXT_WINDOW) throw invalid()
-    return Math.round(tokens)
+    const rounded = Math.round(tokens)
+    if (!Number.isFinite(tokens) || tokens < 0 || rounded >= CONTEXT_WINDOW) throw invalid()
+    return rounded
 }
 
 /** Flags that would hand agy's permission decisions away from OpenCode, or that are not for a long-lived client. */
@@ -128,6 +132,7 @@ export function readOptions(raw: Readonly<Record<string, unknown>> | undefined, 
         compactAt: parseCompactAt(options.compactAt),
         inactivityTimeout: positive(options.inactivityTimeout, "inactivityTimeout", DEFAULTS.inactivityTimeout),
         authMethod: authMethod ?? DEFAULTS.authMethod,
+        openCodeTools: options.openCodeTools === undefined ? DEFAULTS.openCodeTools : strings(options.openCodeTools, "openCodeTools"),
     }
 }
 

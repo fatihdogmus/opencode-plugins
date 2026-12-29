@@ -38,4 +38,7 @@ test("workspaceRoots collects configured dirs, worktrees and granted dirs that e
     assert.equal(roots.cwd, cwd)
     // Inside cwd, missing, duplicates, deny rules and non-directory actions are left out.
     assert.deepEqual(roots.additionalDirectories, [configured, worktree, granted])
+    // Relative ones start at the session's directory, not at the directory OpenCode's service runs in.
+    const relative = workspaceRoots({ directory: cwd, worktrees: [], rules: [], configured: ["", ".", "inner", "../configured", "src"] })
+    assert.deepEqual(relative.additionalDirectories, [configured])
 })

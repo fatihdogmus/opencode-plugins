@@ -401,6 +401,66 @@ test("a lost session starts fresh with a bounded plain-text handoff of the conve
     assert.deepEqual(blocks[1], { type: "text", text: "what word?" })
 })
 
+test("an agy session that was opened but got no prompt still gets the handoff", async (t) => {
+    const history = [user("remember PLUM"), assistant("noted PLUM"), user("what word?")]
+    const handoff = (h: Harness) => received(h.log, "session/prompt")[0]!.params.prompt[0].text
+    // The first turn asks for a model agy does not offer.
+    const unknown = harness(t)
+    await assert.rejects(Promise.resolve(createLanguageModel("no-such-model", unknown.deps).doStream(call(history, headers("ses_e1")))), /does not offer/)
+    await turn(unknown, "ses_e1", history)
+    assert.match(handoff(unknown), /^<conversation_handoff>[\s\S]*remember PLUM/)
+    assert.equal(received(unknown.log, "session/new").length, 1, "in the same agy session")
+
+    // The first turn is interrupted while agy starts, and its process has stopped by the next one.
+    const aborted = harness(t, { idleTimeout: 100 })
+    const model = createLanguageModel("gemini-4-neon", aborted.deps)
+    await collect((await model.doStream(call(history, headers("ses_e2"), AbortSignal.abort()))).stream)
+    assert.equal(received(aborted.log, "session/prompt").length, 0)
+    await waitFor(() => !aborted.manager.get("ses_e2"), 3000, "the idle process to stop")
+    await turn(aborted, "ses_e2", history)
+    assert.match(handoff(aborted), /^<conversation_handoff>[\s\S]*remember PLUM/)
+    // From then on agy has the conversation.
+    await turn(aborted, "ses_e2", [...history, assistant("PLUM"), user("thanks")])
+    assert.deepEqual(received(aborted.log, "session/prompt")[1]!.params.prompt, [{ type: "text", text: "thanks" }])
+})
+
+test("closing, or deleting the session, also stops an agy that is still starting", async (t) => {
+    for (const [stop, reason] of [["closeAll", /shutting down/], ["forget", /session was deleted/]] as const) {
+        const h = harness(t, { env: { FAKE_AGY_HANG: "initialize" } })
+        const failed = assert.rejects(turn(h, "ses_z", [user("x")]), reason)
+        // A second turn that waits for the first must not start another one afterwards.
+        const queued = assert.rejects(turn(h, "ses_z", [user("y")]), reason)
+        await waitFor(() => readLog(h.log).some((entry) => entry.event === "start"), 3000, "agy to start")
+        const { pid } = readLog(h.log)[0]!
+        await (stop === "closeAll" ? h.manager.closeAll() : h.manager.forget("ses_z"))
+        assert.equal(pidAlive(pid), false, stop)
+        await Promise.all([failed, queued])
+        assert.equal(readLog(h.log).filter((entry) => entry.event === "start").length, 1)
+    }
+})
+
+test("an agy that does not start is stopped with the configured timings", async (t) => {
+    const h = harness(t, { env: { FAKE_AGY_HANG: "initialize", FAKE_AGY_IGNORE_EOF: "1", FAKE_AGY_IGNORE_TERM: "1" } })
+    const started = Date.now()
+    await assert.rejects(turn(h, "ses_y", [user("x")], { startupTimeout: 300 }), /did not answer initialize/)
+    // 300 ms startup, 300 ms after EOF and 300 ms after SIGTERM; the defaults take 3.5 s.
+    assert.ok(Date.now() - started < 2500, `took ${Date.now() - started} ms`)
+})
+
+test("a handed-over turn that ends after the idle timeout does not keep its process", async (t) => {
+    const h = harness(t, { idleTimeout: 100, steer: { confirmDelay: 30, handoverGrace: 600 } })
+    const model = createLanguageModel("gemini-4-neon", h.deps)
+    const first = drain((await model.doStream(call([user("STEPS text:a think:t wait:g1 text:b")], headers("ses_x")))).stream)
+    await waitFor(() => stepsSeen(h.log).includes("think:t"), 3000, "the thought")
+    h.steers!.observe(inbox("inb_1", "steer", "ses_x"))
+    assert.equal((await first.parts).at(-1)!.finishReason.raw, "handover")
+    await pause(250)
+    assert.ok(h.manager.get("ses_x"), "the turn still runs")
+    h.release("g1")
+    await waitFor(() => !h.manager.get("ses_x"), 3000, "the idle process to stop")
+    assert.equal(received(h.log, "session/cancel").length, 0)
+})
+
 test("an idle process stops and the next turn resumes its session without a handoff", async (t) => {
     const h = harness(t, { idleTimeout: 100, context: { systemAppend: "ROLE" } })
     const model = createLanguageModel("gemini-4-neon", h.deps)

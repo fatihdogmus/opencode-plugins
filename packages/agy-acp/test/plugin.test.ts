@@ -40,6 +40,9 @@ function fakeContext(input: {
     deny?: (input: any) => boolean
     /** `event.subscribe` throws, or returns a stream that ends at once. */
     events?: "throw" | "end"
+    /** The session hook whose registration fails. */
+    failingHook?: string
+    storageFails?: boolean
 }): FakeContext {
     const hooks: FakeContext["hooks"] = new Map()
     const storage = new Map<string, unknown>()
@@ -72,7 +75,10 @@ function fakeContext(input: {
         location: { directory: input.directory, project: { id: "proj", directory: input.directory, canonical: input.directory } },
         storage: {
             get: async (key: string) => storage.get(key),
-            set: async (key: string, value: unknown) => void storage.set(key, value),
+            set: async (key: string, value: unknown) => {
+                if (input.storageFails) throw new Error("disk full")
+                storage.set(key, value)
+            },
         },
         provider: {
             transform: async (callback: Callback) => {
@@ -93,6 +99,7 @@ function fakeContext(input: {
         },
         session: {
             hook: async (name: string, callback: Callback, options?: { providerID?: string }) => {
+                if (name === input.failingHook) throw new Error("hook refused")
                 hooks.set(`session.${name}`, { callback, ...(options ? { options } : {}) })
                 return registration()
             },
@@ -188,6 +195,89 @@ test("setup registers the agy provider with variant models and provider-scoped h
     }
 })
 
+test("a model OpenCode cached from a disposed instance runs its turns on the instance that replaced it", async (t) => {
+    const root = tempDir()
+    withEnv(t, { FAKE_AGY_LOG: join(root, "agy.log") })
+    t.after(keepAlive())
+    const start = async (directory: string) => {
+        const state = fakeContext({ directory, options: { agyPath: fakeAgyBin(root) } })
+        return { state, cleanup: await setup(state.ctx, { readModels: never, stopTimings: { graceful: 300, terminate: 300 } }) }
+    }
+    const say = async (model: any, text: string) => {
+        const prompt = [{ role: "user", content: [{ type: "text", text }] }]
+        return textOf((await collect((await model.doStream({ prompt, headers: { [HEADERS.session]: "ses_1" } })).stream)) as never)
+    }
+    const old = await start(root)
+    const cached = (await run(old.state, "aisdk.language", { model: { id: "gemini-4-neon" }, sdk: {}, options: {} })).language
+    assert.equal(await say(cached, "one"), "echo: one")
+    await old.cleanup()
+    await assert.rejects(say(cached, "two"), /shutting down/, "nothing has replaced it")
+    const next = await start(root)
+    // The newest instance is that of another directory.
+    const other = await start(tempDir())
+    t.after(other.cleanup)
+    const lastStart = () => readLog(join(root, "agy.log")).filter((entry) => entry.event === "start").at(-1)!
+    assert.equal(await say(cached, "three"), "echo: three")
+    assert.equal(lastStart().cwd, root, "the instance of the same directory")
+
+    // Once its cleanup has begun, an instance starts no agy any more: the call goes to the one that is left.
+    const { pid } = lastStart()
+    const cleaned = next.cleanup()
+    assert.equal(await say(cached, "four"), "echo: four")
+    assert.notEqual(lastStart().pid, pid)
+    assert.notEqual(lastStart().cwd, root)
+    await cleaned
+    const last = other.cleanup()
+    await assert.rejects(say(cached, "five"), /shutting down/)
+    await last
+    assert.equal(liveProcessCount(), 0)
+})
+
+test("a setup that fails leaves no subscription, registration or instance behind", async (t) => {
+    const directory = tempDir()
+    const old = fakeContext({ directory })
+    const cleanup = await setup(old.ctx, { readModels: never })
+    const cached = (await run(old, "aisdk.language", { model: { id: "gemini-4-neon" }, sdk: {}, options: {} })).language
+    await cleanup()
+    const state = fakeContext({ directory, failingHook: "title", options: { agyPath: "/nonexistent/agy" } })
+    await assert.rejects(setup(state.ctx, { readModels: never }), /hook refused/)
+    assert.equal(state.subscriptions[0]!.signal?.aborted, true)
+    assert.equal(state.ended, 1)
+    assert.equal(state.disposed, 5, "the registrations before the failed one")
+    // The failed instance is not taken for a replacement of the old one, whose own manager is closed.
+    const prompt = [{ role: "user", content: [{ type: "text", text: "x" }] }]
+    await assert.rejects(Promise.resolve(cached.doStream({ prompt, headers: { [HEADERS.session]: "ses_1" } })), /shutting down/)
+})
+
+test("deleting a session stops its agy", async (t) => {
+    const { state, log, start } = await execution(t)
+    await start("ses_gone", "hi")
+    await start("ses_kept", "hi")
+    const [gone, kept] = readLog(log).filter((entry) => entry.event === "start").map((entry) => entry.pid)
+    state.push({ type: "session.deleted", data: { sessionID: "ses_gone" } })
+    state.push({ type: "session.deleted", data: { sessionID: "ses_unknown" } })
+    await waitFor(() => !pidAlive(gone!), 3000, "agy to exit")
+    assert.equal(pidAlive(kept!), true)
+})
+
+test("text of a handed-over turn that agy ended is delivered when the execution ends, but not after an interrupt", async (t) => {
+    const { state, log, start, steer, gate } = await execution(t)
+    for (const [index, type] of (["succeeded", "interrupted"] as const).entries()) {
+        const session = `ses_${type}`
+        const parts = start(session, `STEPS text:a think:t wait:g${index} text:b`)
+        await waitFor(() => stepsSeen(log).filter((step) => step === "think:t").length === index + 1, 3000, "the thought")
+        steer(session)
+        assert.equal(((await parts).at(-1) as any).finishReason.raw, "handover")
+        gate(`g${index}`)
+        await waitFor(() => readLog(log).filter((entry) => entry.event === "turn-end").length === index + 1, 3000, "the turn to end")
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        state.push({ type: `session.execution.${type}`, data: { sessionID: session } })
+        await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    assert.deepEqual(state.synthetic.map(({ sessionID, text }) => [sessionID, /bsteered: no steering/.test(text)]), [["ses_succeeded", true]])
+    assert.equal(received(log, "session/cancel").length, 0)
+})
+
 test("the catalog is refreshed from agy, saved, and the provider reloaded", async (t) => {
     const state = fakeContext({ directory: tempDir() })
     const fresh: AgyModel[] = [
@@ -208,6 +298,21 @@ test("the catalog is refreshed from agy, saved, and the provider reloaded", asyn
     t.after(cleanupSecond)
     assert.equal(second.providers[0]!.models[0].id, "gemini-5-zinc")
     assert.equal(asked, 0)
+
+    // A list that cannot be saved is used all the same.
+    t.mock.method(console, "warn", () => {})
+    const unsaved = fakeContext({ directory: tempDir(), storageFails: true })
+    t.after(await setup(unsaved.ctx, { readModels: async () => fresh }))
+    await waitFor(() => unsaved.reloads === 1, 2000, "the provider reload")
+    assert.equal(unsaved.providers[0]!.models[0].id, "gemini-5-zinc")
+
+    // One that arrives after the plugin was unloaded is dropped.
+    const unloaded = fakeContext({ directory: tempDir() })
+    let answer!: (models: AgyModel[]) => void
+    await (await setup(unloaded.ctx, { readModels: () => new Promise((resolve) => (answer = resolve)) }))()
+    answer(fresh)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.deepEqual([unloaded.reloads, unloaded.storage.size], [0, 0])
 })
 
 test("model.request tags agy requests and refuses background generation; title, compaction and retry use no agy turn", async (t) => {
@@ -300,7 +405,9 @@ test("a subagent session runs on agy with its role prompt, instructions, extra r
     })
     const language = await run(state, "aisdk.language", { model: { id: "gemini-4-neon" }, sdk: {}, options: {} })
     const prompt = [{ role: "user", content: [{ type: "text", text: `PERMISSION edit ${join(worktree, "a.ts")}` }] }]
-    const parts = await collect((await language.language.doStream({ prompt, headers: request.headers })).stream)
+    // OpenCode offers this agent Code Mode, but not `subagent`.
+    const tools = ["execute", "read"].map((name) => ({ type: "function", name, inputSchema: { type: "object" } }))
+    const parts = await collect((await language.language.doStream({ prompt, headers: request.headers, tools })).stream)
     assert.equal(textOf(parts as never), "permission: deny")
 
     const created = received(log, "session/new")[0]!
@@ -309,7 +416,9 @@ test("a subagent session runs on agy with its role prompt, instructions, extra r
     const append: string = created.params._meta.antigravity.systemPrompt.append
     assert.match(append, /<opencode_agent name="worker-neon">\nYou are worker-neon\. Start every reply with \[NEON\]\./)
     assert.match(append, /Run pnpm check\./)
-    assert.doesNotMatch(append, /Use execute for tools/)
+    assert.match(append, /MCP server whose name starts with `opencode_`: execute\./)
+    assert.match(append, /Use execute for tools/)
+    assert.equal(created.params.mcpServers.length, 1)
     assert.deepEqual(
         received(log, "session/set_config_option").map((entry) => `${entry.params.configId}=${entry.params.value}`),
         ["model=gemini-4-neon", "thought_level=low"],
@@ -349,6 +458,7 @@ test("setup follows the session inbox: a steer message hands over a running turn
         "session.execution.succeeded",
         "session.execution.failed",
         "session.execution.interrupted",
+        "session.deleted",
     ])
     assert.equal(state.subscriptions[0]!.signal?.aborted, false)
 

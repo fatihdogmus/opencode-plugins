@@ -142,7 +142,7 @@ export function fallbackName(tool: string): string {
  */
 export function displayCall(tool: string, title: string | undefined, rawInput: unknown, native = true): DisplayCall {
     const args = typeof rawInput === "object" && rawInput !== null && !Array.isArray(rawInput) ? (rawInput as Args) : {}
-    const mapper = native ? MAPPERS[tool] : undefined
+    const mapper = native && Object.hasOwn(MAPPERS, tool) ? MAPPERS[tool] : undefined
     const mapped = mapper?.[1](args)
     if (mapper && mapped) return { name: mapper[0], input: mapped, native: true }
     const name = fallbackName(tool)
@@ -160,6 +160,9 @@ function unwrap(value: unknown): string | undefined {
     return undefined
 }
 
+/** The keys of agy's wrapping, for telling it from a JSON file or a command's JSON output with keys of its own. */
+const WRAPPING = ["output", "error", "exit_code", "exitCode"]
+
 /**
  * The text OpenCode shows as a tool's output: agy's own `{"output": "…"}` wrapping removed and line endings normalized,
  * so it reads as the file, command output or message it is. Other values are shown as indented JSON.
@@ -172,7 +175,8 @@ export function outputText(rawOutput: unknown): string {
     const trimmed = text.trim()
     if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
         try {
-            const inner = unwrap(JSON.parse(trimmed))
+            const parsed = JSON.parse(trimmed) as object
+            const inner = Object.keys(parsed).every((key) => WRAPPING.includes(key)) ? unwrap(parsed) : undefined
             if (inner !== undefined) text = inner
         } catch {
             // Plain text that happens to look like an object.

@@ -69,6 +69,14 @@ test("unknown tools and arguments that do not map keep agy's name and arguments"
     // A malformed edit list falls back rather than showing half an edit.
     assert.equal(displayCall("edit_file", "File n", { Path: "/w/n", Edits: [{ Target: "a" }] }).name, "agy_edit_file")
     assert.equal(displayCall("weird tool!", undefined, undefined).name, "agy_weird_tool_")
+    assert.equal(displayCall("constructor", undefined, {}).name, "agy_constructor")
+})
+
+test("outputText shows a file or an output that is JSON itself in full", () => {
+    for (const json of ['{"content":"hello","version":1}', '{"message":"ok"}', '{"error":"none","id":2}', "{}"]) {
+        assert.equal(outputText({ output: json }), json)
+    }
+    assert.equal(outputText('{"output":"a","exit_code":0}'), "a")
 })
 
 test("outputText unwraps agy's { output } and normalizes line endings", () => {

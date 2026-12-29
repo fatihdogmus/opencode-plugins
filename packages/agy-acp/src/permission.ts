@@ -1,5 +1,7 @@
 // Maps agy's `session/request_permission` to OpenCode permission checks, and OpenCode's decision back to agy's options.
 import { dirname, isAbsolute, relative, sep } from "node:path"
+import { within } from "./directories.ts"
+import { BRIDGE_NAME } from "./tool-bridge.ts"
 
 /** The OpenCode action for each ACP tool kind; anything else is checked as `agy`. */
 const ACTIONS: Readonly<Record<string, string>> = {
@@ -58,15 +60,10 @@ function field(value: unknown, ...keys: string[]): string | undefined {
     return undefined
 }
 
-function inside(path: string, directory: string): boolean {
-    const rel = relative(directory, path)
-    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
-}
-
 /** A path as OpenCode's `read`/`edit` rules see it: relative inside the session directory, absolute outside. */
 export function permissionPath(path: string, context: PathContext): string {
     if (!isAbsolute(path)) return path
-    if (inside(path, context.directory)) {
+    if (within(path, context.directory)) {
         const rel = relative(context.directory, path)
         return rel === "" ? "." : rel.split(sep).join("/")
     }
@@ -108,7 +105,7 @@ export function permissionChecks(request: PermissionRequest, context: PathContex
         const external = [
             ...new Set(
                 paths
-                    .filter((path) => isAbsolute(path) && !context.internal.some((directory) => inside(path, directory)))
+                    .filter((path) => isAbsolute(path) && !context.internal.some((directory) => within(path, directory)))
                     .map((path) => `${dirname(path)}/*`),
             ),
         ]
@@ -118,6 +115,11 @@ export function permissionChecks(request: PermissionRequest, context: PathContex
         return checks
     }
     return [{ action, resources: [tool], metadata }]
+}
+
+/** Whether an agy tool call is a call to the plugin's server for OpenCode's tools (see `tool-bridge.ts`). */
+export function isBridgeCall(call: { readonly name?: string; readonly rawInput?: unknown } | undefined): boolean {
+    return call?.name === "call_mcp_tool" && BRIDGE_NAME.test(field(call.rawInput, "ServerName") ?? "")
 }
 
 export type PermissionOutcome = { outcome: { outcome: "selected"; optionId: string } } | { outcome: { outcome: "cancelled" } }
